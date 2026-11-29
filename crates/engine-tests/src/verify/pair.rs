@@ -99,55 +99,66 @@ mod tests {
     /// A row in the source but not yet in the copy when both are read is not
     /// drift once it lands within `grace`; a row still different after it is.
     /// Both tables share one connection, so they are read one after the other.
+    ///
+    /// A full read settles the late row in the key re-check. Block mode
+    /// settles it earlier: its segment matches when fingerprinted again
+    /// after `grace`, so the key re-check has nothing left to settle.
     #[traced_test]
     #[tokio::test(flavor = "multi_thread")]
     async fn pair_rechecks_differing_keys_after_grace() {
-        let dir = Direction::POSTGRES_TO_POSTGRES;
-        dir.reset().await;
-        for table in ["orders_a", "orders_b"] {
-            dir.dst_execute(&format!(
-                "CREATE TABLE {table} (id INT PRIMARY KEY, total NUMERIC(10,2));
-             INSERT INTO {table} SELECT g, g * 1.5 FROM generate_series(1, 100) g"
-            ))
-            .await;
-        }
-        // In flight: written to the source, not copied yet.
-        dir.dst_execute("INSERT INTO orders_a VALUES (101, 7.00)")
-            .await;
-        // Real drift: the copy holds another total.
-        dir.dst_execute("UPDATE orders_b SET total = 0 WHERE id = 50")
-            .await;
-
-        let ppl = dir.ppl(
-            r#"
-        pair "orders" {
-            source { connection = connection.dst table = "orders_a" }
-            target { connection = connection.dst table = "orders_b" }
-            grace  = "3s"
-        }
-        "#,
-        );
-
-        // The copy catches up a second into the grace period.
-        let copier = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            dir.dst_execute("INSERT INTO orders_b VALUES (101, 7.00)")
+        for (mode, settled) in [("full", 1), ("auto", 0)] {
+            let dir = Direction::POSTGRES_TO_POSTGRES;
+            dir.reset().await;
+            for table in ["orders_a", "orders_b"] {
+                dir.dst_execute(&format!(
+                    "CREATE TABLE {table} (id INT PRIMARY KEY, total NUMERIC(10,2));
+                 INSERT INTO {table} SELECT g, g * 1.5 FROM generate_series(1, 100) g"
+                ))
                 .await;
-        });
+            }
+            // In flight: written to the source, not copied yet.
+            dir.dst_execute("INSERT INTO orders_a VALUES (101, 7.00)")
+                .await;
+            // Real drift: the copy holds another total.
+            dir.dst_execute("UPDATE orders_b SET total = 0 WHERE id = 50")
+                .await;
 
-        let run = drift_run(&ppl, &[]).await;
-        copier.await.expect("copier");
+            let ppl = dir.ppl(&format!(
+                r#"
+            pair "orders" {{
+                source {{ connection = connection.dst table = "orders_a" }}
+                target {{ connection = connection.dst table = "orders_b" }}
+                grace  = "3s"
+                mode   = "{mode}"
+            }}
+            "#
+            ));
 
-        let orders = &run.tables[0];
-        assert_eq!(
-            orders.result,
-            ReportResult::Mismatch,
-            "{:?}",
-            orders.message
-        );
-        assert_eq!((orders.missing, orders.changed, orders.extra), (0, 1, 0));
-        assert_eq!(orders.divergences[0].key, "id=50");
-        assert_eq!(orders.recheck, Some(Recheck::Done { settled: 1 }));
+            // The copy catches up a second into the grace period.
+            let copier = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                dir.dst_execute("INSERT INTO orders_b VALUES (101, 7.00)")
+                    .await;
+            });
+
+            let run = drift_run(&ppl, &[]).await;
+            copier.await.expect("copier");
+
+            let orders = &run.tables[0];
+            assert_eq!(
+                orders.result,
+                ReportResult::Mismatch,
+                "[{mode}] {:?}",
+                orders.message
+            );
+            assert_eq!(
+                (orders.missing, orders.changed, orders.extra),
+                (0, 1, 0),
+                "[{mode}]"
+            );
+            assert_eq!(orders.divergences[0].key, "id=50", "[{mode}]");
+            assert_eq!(orders.recheck, Some(Recheck::Done { settled }), "[{mode}]");
+        }
     }
 
     /// The same logical rows, typed the way each engine types them, must hash

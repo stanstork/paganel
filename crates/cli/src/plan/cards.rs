@@ -3,7 +3,7 @@ use super::sample::card_sample;
 use super::section;
 use super::style::Sty;
 use engine_core::plan::hook::HookSpec;
-use engine_core::plan::pair::{PairSide, PairSpec};
+use engine_core::plan::pair::{BlockMode, PairSide, PairSpec};
 use engine_planner::plan::{
     execution::migration_report::MigrationReport,
     pipeline::{cascade::CascadeTablePlan, plan::PipelinePlan},
@@ -80,13 +80,19 @@ pub(super) fn pair_cards(out: &mut String, pairs: &[PairSpec], s: &Sty) {
     for p in pairs {
         let format_side = |side: &PairSide| format!("{}.{}", side.connection.name, side.table);
 
+        // `auto` is the default and goes unsaid.
+        let mode = match p.block.mode {
+            BlockMode::Auto => "",
+            BlockMode::Blocks => " · blocks only",
+            BlockMode::Full => " · full read",
+        };
         let _ = writeln!(
             out,
             "  {} {}  {}",
             s.bold(s.glyph_pipe()),
             s.bold(&format!("{:<NAME_W$}", p.name)),
             s.dim(&format!(
-                "{} → {}",
+                "{} → {}{mode}",
                 format_side(&p.source),
                 format_side(&p.target)
             )),

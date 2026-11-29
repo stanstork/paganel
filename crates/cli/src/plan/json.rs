@@ -1,7 +1,7 @@
 use super::fmt::filter_preview;
 use engine_core::plan::{
     hook::HookSpec,
-    pair::{PairSide, PairSpec},
+    pair::{BlockMode, PairSide, PairSpec},
 };
 use engine_planner::plan::execution::migration_report::MigrationReport;
 use serde::Serialize;
@@ -45,6 +45,15 @@ pub struct PairJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<Vec<String>>,
     pub grace_secs: u64,
+    pub block: PairBlockJson,
+}
+
+#[derive(Serialize)]
+pub struct PairBlockJson {
+    pub mode: &'static str,
+    pub leaf_rows: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -93,6 +102,15 @@ impl From<&PairSpec> for PairJson {
             map: p.columns.clone(),
             key: p.key.clone(),
             grace_secs: p.grace.as_secs(),
+            block: PairBlockJson {
+                mode: match p.block.mode {
+                    BlockMode::Auto => "auto",
+                    BlockMode::Blocks => "blocks",
+                    BlockMode::Full => "full",
+                },
+                leaf_rows: p.block.leaf_rows,
+                timeout_secs: p.block.statement_timeout.map(|t| t.as_secs()),
+            },
         }
     }
 }
