@@ -1,5 +1,7 @@
 use crate::{DiffOutcome, blocks::BlockStats};
-use model::integrity::report::{DivergenceReport, ReportResult, TableReport};
+use model::integrity::report::{
+    BlockReport, BlockReportMode, DivergenceReport, ReportResult, TableReport,
+};
 use std::time::Instant;
 
 /// The report when every segment matched: no row was read.
@@ -26,6 +28,27 @@ pub(super) fn block_match(
         message: None,
         new_since_last: false,
         recheck: None,
+        block: Some(blocks_used(stats, [0, 0])),
+    }
+}
+
+pub(super) fn blocks_used(stats: BlockStats, rows_read: [u64; 2]) -> BlockReport {
+    BlockReport {
+        mode: BlockReportMode::Blocks,
+        fallback: None,
+        rounds: stats.rounds,
+        segments: stats.segments,
+        rows_read,
+    }
+}
+
+pub(super) fn read_in_full(reason: String, rows_read: [u64; 2]) -> BlockReport {
+    BlockReport {
+        mode: BlockReportMode::Full,
+        fallback: Some(reason),
+        rounds: 0,
+        segments: 0,
+        rows_read,
     }
 }
 
@@ -53,5 +76,6 @@ pub(super) fn report_from(pipeline: &str, table: &str, outcome: &DiffOutcome) ->
         message: None,
         new_since_last: false,
         recheck: None,
+        block: None,
     }
 }

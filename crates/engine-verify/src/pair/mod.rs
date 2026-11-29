@@ -22,7 +22,7 @@ use model::integrity::{
     pair::pair_pipeline,
     report::{Recheck, ReportResult, TableReport},
 };
-use report::{block_match, report_from};
+use report::{block_match, blocks_used, read_in_full, report_from};
 use sides::{Sides, both};
 use specs::side_specs;
 use std::time::Instant;
@@ -105,6 +105,7 @@ async fn diff_blocks(
                 };
                 let mut report =
                     diff_rows(sessions, hash_log, pipeline, progress, Some(&ranges), start).await?;
+                report.block = Some(blocks_used(stats, rows_read(&report)));
                 // The leaf read saw only the differing ranges; level 0 counted all.
                 report.expected_rows = stats.rows[0];
                 report.actual_rows = Some(stats.rows[1]);
@@ -125,8 +126,16 @@ async fn diff_blocks(
             spec.name
         )));
     }
+
     info!(pair = %spec.name, %reason, "block mode not used; reading both tables in full");
-    diff_rows(sides, hash_log, pipeline, progress, None, start).await
+
+    let mut report = diff_rows(sides, hash_log, pipeline, progress, None, start).await?;
+    report.block = Some(read_in_full(
+        reason,
+        [report.expected_rows, report.actual_rows.unwrap_or(0)],
+    ));
+
+    Ok(report)
 }
 
 /// Hash both sides into the row-hash log, diff them by key, and re-read the
@@ -203,4 +212,9 @@ async fn diff_rows(
 
     report.duration_ms = start.elapsed().as_millis() as u64;
     Ok(report)
+}
+
+/// The rows a diff read per side, source then target.
+fn rows_read(report: &TableReport) -> [u64; 2] {
+    [report.expected_rows, report.actual_rows.unwrap_or(0)]
 }

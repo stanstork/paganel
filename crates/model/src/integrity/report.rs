@@ -48,6 +48,9 @@ pub struct TableReport {
     /// Pairs only: whether differing keys were read again after `grace`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recheck: Option<Recheck>,
+    /// Pairs only: how block mode compared the pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<BlockReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +79,25 @@ pub enum Recheck {
     Done { settled: u64 },
     /// The counts are from the first read alone.
     Skipped { reason: String },
+}
+
+/// How a pair in `auto` or `blocks` mode was compared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockReport {
+    pub mode: BlockReportMode,
+    /// Why the pair was read in full instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    pub rounds: u32,
+    pub segments: u64,
+    pub rows_read: [u64; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockReportMode {
+    Blocks,
+    Full,
 }
 
 impl TableReport {
@@ -109,6 +131,7 @@ impl TableReport {
             message: None,
             new_since_last: false,
             recheck: None,
+            block: None,
         }
     }
 
@@ -179,6 +202,7 @@ impl From<&VerificationResult> for TableReport {
                     message: None,
                     new_since_last: false,
                     recheck: None,
+                    block: None,
                 }
             }
             VerificationResult::Mismatch {
@@ -204,6 +228,7 @@ impl From<&VerificationResult> for TableReport {
                 message: None,
                 new_since_last: false,
                 recheck: None,
+                block: None,
             },
             VerificationResult::NoPriorRun { pipeline, table } => {
                 Self::uncompared(pipeline.clone(), table.clone(), ReportResult::NoPriorRun)

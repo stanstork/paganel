@@ -6,7 +6,7 @@ mod tests {
     use engine_verify::{NoopProgress, VerifyOptions, VerifyState, discover_targets, run_drift};
     use model::integrity::{
         drift::DriftRun,
-        report::{ReportResult, TableReport},
+        report::{BlockReportMode, ReportResult, TableReport},
     };
     use ppl_syntax::builder::parse;
     use std::sync::Arc;
@@ -178,6 +178,13 @@ mod tests {
         assert_eq!(clean.tables[0].expected_rows, ROWS);
         assert_eq!(clean.tables[1].expected_rows, 20_000);
 
+        let block = clean.tables[0].block.clone().expect("block report");
+        assert_eq!(
+            (block.mode, block.rounds, block.rows_read),
+            (BlockReportMode::Blocks, 0, [0, 0])
+        );
+        assert!(block.segments > 0);
+
         tamper(table).await;
         let blocks = drift(&ppl, BlockMode::Blocks, 5).await;
         let full = drift(&ppl, BlockMode::Full, 5).await;
@@ -192,6 +199,16 @@ mod tests {
             ["id=12345", "id=20000", "id=30001", "id=50000", "id=777"]
         );
         assert_eq!(summary(&blocks.tables[1]).3, [1, 2, 0], "the where applies");
+
+        // Narrowing ran (leaf_rows = 5 is below a level-0 segment's ~40
+        // rows), and the leaf read touched a small part of the table.
+        let block = blocks.tables[0].block.clone().expect("block report");
+        assert_eq!(block.mode, BlockReportMode::Blocks);
+        assert!(block.rounds > 0, "{block:?}");
+        assert!(block.rows_read.iter().all(|&r| r < ROWS / 10), "{block:?}");
+
+        // `full` is v1: no block report.
+        assert_eq!(full.tables[0].block, None);
     }
 
     /// A column block mode can't compare: `Auto` reads in full and gets
@@ -207,6 +224,18 @@ mod tests {
         let auto = drift(&ppl, BlockMode::Auto, 5).await;
         let full = drift(&ppl, BlockMode::Full, 5).await;
         assert_eq!(summary(&auto.tables[0]), summary(&full.tables[0]));
+
+        let block = auto.tables[0].block.clone().expect("block report");
+        assert_eq!(block.mode, BlockReportMode::Full);
+        assert!(
+            block
+                .fallback
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ratio"),
+            "{block:?}"
+        );
+        assert_eq!(block.rows_read, [ROWS, ROWS], "a full read of both sides");
 
         let refused = drift(&ppl, BlockMode::Blocks, 5).await;
         let message = refused.tables[0].message.clone().unwrap_or_default();

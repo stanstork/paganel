@@ -51,11 +51,11 @@ pub struct PairSide {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlockMode {
     /// Blocks when the tables qualify, else a full read.
+    #[default]
     Auto,
     /// Blocks, or an error saying why not.
     Blocks,
     /// Read both tables in full.
-    #[default]
     Full,
 }
 
@@ -114,6 +114,7 @@ impl PlanBuilder {
 
         let mut key = None;
         let mut grace = DEFAULT_GRACE;
+        let mut options = BlockOptions::default();
 
         for attr in &block.attributes {
             match attr.key.name.as_str() {
@@ -123,6 +124,34 @@ impl PlanBuilder {
                         return Err(err("`grace` must be a duration such as \"30s\"".into()));
                     };
                     grace = Duration::from_secs(parse_duration(&s)?);
+                }
+                "mode" => {
+                    let mode = match self.eval_with_definitions(&attr.value)? {
+                        Value::String(s) => match s.as_str() {
+                            "auto" => Some(BlockMode::Auto),
+                            "blocks" => Some(BlockMode::Blocks),
+                            "full" => Some(BlockMode::Full),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    options.mode = mode.ok_or_else(|| {
+                        err("`mode` must be \"auto\", \"blocks\" or \"full\"".into())
+                    })?;
+                }
+                "leaf_rows" => match self.eval_with_definitions(&attr.value)? {
+                    Value::Int(n) if n > 0 => options.leaf_rows = n as u64,
+                    _ => return Err(err("`leaf_rows` must be a positive number".into())),
+                },
+                "timeout" => {
+                    let Value::String(s) = self.eval_with_definitions(&attr.value)? else {
+                        return Err(err(
+                            "`timeout` must be a duration such as \"10m\", or \"0s\" for none"
+                                .into(),
+                        ));
+                    };
+                    let secs = parse_duration(&s)?;
+                    options.statement_timeout = (secs > 0).then(|| Duration::from_secs(secs));
                 }
                 other => return Err(err(format!("unknown attribute `{other}`"))),
             }
@@ -135,7 +164,7 @@ impl PlanBuilder {
             columns,
             key,
             grace,
-            block: BlockOptions::default(),
+            block: options,
         })
     }
 
@@ -442,8 +471,51 @@ mod tests {
     }
 
     #[test]
+    fn block_settings_resolve() {
+        use crate::plan::pair::{BlockMode, BlockOptions};
+
+        let plan = build(&pair_with("")).unwrap();
+        assert_eq!(plan.pairs[0].block, BlockOptions::default());
+        assert_eq!(plan.pairs[0].block.mode, BlockMode::Auto);
+        assert_eq!(plan.pairs[0].block.leaf_rows, 10_000);
+        assert_eq!(
+            plan.pairs[0].block.statement_timeout,
+            Some(Duration::from_secs(600))
+        );
+
+        let plan = build(&pair_with(
+            r#"mode = "blocks"  leaf_rows = 500  timeout = "2m""#,
+        ))
+        .unwrap();
+        assert_eq!(
+            plan.pairs[0].block,
+            BlockOptions {
+                mode: BlockMode::Blocks,
+                leaf_rows: 500,
+                statement_timeout: Some(Duration::from_secs(120)),
+            }
+        );
+
+        let plan = build(&pair_with(r#"mode = "full"  timeout = "0s""#)).unwrap();
+        assert_eq!(plan.pairs[0].block.mode, BlockMode::Full);
+        assert_eq!(plan.pairs[0].block.statement_timeout, None);
+    }
+
+    #[test]
     fn mistakes_are_named() {
         let cases = [
+            (
+                pair_with(r#"mode = "fast""#),
+                "`mode` must be \"auto\", \"blocks\" or \"full\"",
+            ),
+            (
+                pair_with("leaf_rows = 0"),
+                "`leaf_rows` must be a positive number",
+            ),
+            (
+                pair_with("timeout = 30"),
+                "`timeout` must be a duration such as \"10m\", or \"0s\" for none",
+            ),
             (
                 r#"pair "a" { source { connection = connection.app table = "t" } }"#.to_string(),
                 "needs both a `source` and a `target`",

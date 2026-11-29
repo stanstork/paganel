@@ -17,7 +17,9 @@ use model::{
     hook::result::HookDeliveryResult,
     integrity::{
         drift::DriftRun,
-        report::{DivergenceReportKind, Recheck, ReportResult, TableReport},
+        report::{
+            BlockReport, BlockReportMode, DivergenceReportKind, Recheck, ReportResult, TableReport,
+        },
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -210,10 +212,30 @@ fn format_table(t: &TableReport) -> String {
         Some(Recheck::Skipped { reason }) => format!(", not re-checked: {reason}"),
         _ => String::new(),
     };
+    let block = match &t.block {
+        Some(BlockReport {
+            mode: BlockReportMode::Blocks,
+            rounds,
+            segments,
+            rows_read,
+            ..
+        }) => format!(
+            "; blocks: {} segments, {} round{}, {} rows read",
+            commas(*segments),
+            rounds,
+            if *rounds == 1 { "" } else { "s" },
+            commas(rows_read[0].max(rows_read[1]))
+        ),
+        Some(BlockReport {
+            fallback: Some(reason),
+            ..
+        }) => format!("; full read: {reason}"),
+        _ => String::new(),
+    };
 
     match t.result {
         ReportResult::Match => format!(
-            "✓ {name} - match ({} rows, {}ms{recheck})",
+            "✓ {name} - match ({} rows, {}ms{recheck}{block})",
             commas(t.expected_rows),
             commas(t.duration_ms)
         ),
@@ -224,7 +246,7 @@ fn format_table(t: &TableReport) -> String {
                 ""
             };
             let mut out = format!(
-                "✗ {name} - MISMATCH{new} ({} missing, {} changed, {} extra{recheck})",
+                "✗ {name} - MISMATCH{new} ({} missing, {} changed, {} extra{recheck}{block})",
                 commas(t.missing),
                 commas(t.changed),
                 commas(t.extra)
