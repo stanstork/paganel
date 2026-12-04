@@ -1,12 +1,16 @@
+mod lanes;
 mod narrow;
 mod plan;
 mod preflight;
 mod segments;
 mod side;
 
-use crate::{error::VerifyError, pair::SideSpecs};
+use crate::{error::VerifyError, pair::SideSpecs, profile::BlockProfile};
 use connectors::{session::SessionSettings, sql::metadata::table::TableMetadata};
 use engine_core::{drivers::DriverRef, plan::pair::PairSpec};
+use futures_util::future::try_join_all;
+use model::execution::connection::Connection;
+use std::time::Instant;
 use tracing::info;
 
 /// Ranges per query, in fingerprints and leaf reads.
@@ -39,7 +43,8 @@ pub(crate) struct BlockRun {
     pub narrowed: Narrowed,
 }
 
-/// Open a session per side and narrow the pair down to the key ranges that differ.
+/// Open `lanes` sessions per side and narrow the pair down to the key ranges
+/// that differ. The leaf read reuses each side's first session.
 pub(crate) async fn run(
     spec: &PairSpec,
     specs: &SideSpecs,
@@ -49,15 +54,30 @@ pub(crate) async fn run(
     let settings = SessionSettings {
         statement_timeout: spec.block.statement_timeout,
     };
-    let (source, target) = tokio::try_join!(
-        DriverRef::open_session(&spec.source.connection, &settings),
-        DriverRef::open_session(&spec.target.connection, &settings),
+    let lanes = spec.block.lanes.max(1);
+    let mut profile = BlockProfile::default();
+    let start = Instant::now();
+    let (mut sources, mut targets) = tokio::try_join!(
+        sessions(&spec.source.connection, &settings, lanes),
+        sessions(&spec.target.connection, &settings, lanes),
     )?;
+    profile.sessions = start.elapsed();
 
-    let narrowed = narrow::narrow(spec, specs, source_meta, target_meta, &source, &target).await?;
+    let narrowed = narrow::narrow(
+        spec,
+        specs,
+        source_meta,
+        target_meta,
+        &sources,
+        &targets,
+        &mut profile,
+    )
+    .await?;
+    profile.log(&spec.name, lanes);
     if let Narrowed::Match(stats) | Narrowed::Leaves { stats, .. } = &narrowed {
         info!(
             pair = %spec.name,
+            lanes,
             rounds = stats.rounds,
             segments = stats.segments,
             leaf_ranges = stats.leaf_ranges,
@@ -66,9 +86,18 @@ pub(crate) async fn run(
             "block mode",
         );
     }
+    // The other lanes' sessions close here.
     Ok(BlockRun {
-        source,
-        target,
+        source: sources.swap_remove(0),
+        target: targets.swap_remove(0),
         narrowed,
     })
+}
+
+async fn sessions(
+    connection: &Connection,
+    settings: &SessionSettings,
+    lanes: usize,
+) -> Result<Vec<DriverRef>, VerifyError> {
+    Ok(try_join_all((0..lanes).map(|_| DriverRef::open_session(connection, settings))).await?)
 }

@@ -86,13 +86,18 @@ pub(super) fn pair_cards(out: &mut String, pairs: &[PairSpec], s: &Sty) {
             BlockMode::Blocks => " · blocks only",
             BlockMode::Full => " · full read",
         };
+        // Lanes only matter when block mode can run.
+        let lanes = match (p.block.mode, p.block.lanes) {
+            (BlockMode::Full, _) | (_, 0 | 1) => String::new(),
+            (_, n) => format!(" · {n} lanes"),
+        };
         let _ = writeln!(
             out,
             "  {} {}  {}",
             s.bold(s.glyph_pipe()),
             s.bold(&format!("{:<NAME_W$}", p.name)),
             s.dim(&format!(
-                "{} → {}{mode}",
+                "{} → {}{mode}{lanes}",
                 format_side(&p.source),
                 format_side(&p.target)
             )),

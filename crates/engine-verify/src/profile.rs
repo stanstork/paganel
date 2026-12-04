@@ -3,8 +3,6 @@ use model::records::Record;
 use std::{sync::OnceLock, time::Duration};
 use tracing::{info, warn};
 
-/// Rows per keyset page when `PAGANEL_PAGE_ROWS` is not set.
-const DEFAULT_PAGE_ROWS: usize = 1000;
 const BYTES_PER_MIB: f64 = 1_048_576.0;
 
 /// True when `PAGANEL_PROFILE` is set.
@@ -33,11 +31,6 @@ pub(crate) fn page_rows_override() -> Option<usize> {
             }
         }
     })
-}
-
-/// Rows per keyset page: `PAGANEL_PAGE_ROWS`, or the default.
-pub(crate) fn page_rows() -> usize {
-    page_rows_override().unwrap_or(DEFAULT_PAGE_ROWS)
 }
 
 /// Where one table read spent its time, page by page.
@@ -78,15 +71,18 @@ impl ReadProfile {
             return;
         }
 
-        let wait_per_page_ms = if self.pages > 0 {
-            self.wait.as_secs_f64() * 1_000.0 / self.pages as f64
+        let (wait_per_page_ms, rows_per_page) = if self.pages > 0 {
+            (
+                self.wait.as_secs_f64() * 1_000.0 / self.pages as f64,
+                self.rows / self.pages,
+            )
         } else {
-            0.0
+            (0.0, 0)
         };
 
         info!(
             table,
-            page_rows = page_rows(),
+            rows_per_page,
             pages = self.pages,
             rows = self.rows,
             payload_mb = %format_args!("{:.1}", self.bytes as f64 / BYTES_PER_MIB),
@@ -97,6 +93,37 @@ impl ReadProfile {
             hash_ms = ms(self.hash),
             write_ms = ms(self.write),
             "read profile",
+        );
+    }
+}
+
+/// Where block mode spent its time before the leaf read.
+#[derive(Debug, Default)]
+pub(crate) struct BlockProfile {
+    pub(crate) sessions: Duration,
+    pub(crate) preflight: Duration,
+    pub(crate) probe: Duration,
+    pub(crate) level0: Duration,
+    /// Every fingerprint query after level 0: grace re-check and narrowing.
+    pub(crate) rounds: Duration,
+}
+
+impl BlockProfile {
+    /// Log the profile, when profiling is on.
+    pub(crate) fn log(&self, pair: &str, lanes: usize) {
+        if !enabled() {
+            return;
+        }
+
+        info!(
+            pair,
+            lanes,
+            sessions_ms = ms(self.sessions),
+            preflight_ms = ms(self.preflight),
+            probe_ms = ms(self.probe),
+            level0_ms = ms(self.level0),
+            rounds_ms = ms(self.rounds),
+            "block profile",
         );
     }
 }

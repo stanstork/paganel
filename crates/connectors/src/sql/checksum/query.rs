@@ -32,6 +32,27 @@ pub fn filter_expr(filter: Option<&SqlFilter>) -> Result<Option<Expr>, DbError> 
     }
 }
 
+/// `filter` narrowed to keys from `lo` to `hi` (closed; `None` leaves that
+/// end open): one lane's share of a level-0 query.
+pub fn within_keys(
+    table_name: &str,
+    key: &str,
+    filter: Option<&Expr>,
+    lo: Option<i64>,
+    hi: Option<i64>,
+) -> Option<Expr> {
+    let k = || column(Some(table_name), key);
+    let bound = |op_: BinaryOperator, v: i64| op(k(), op_, Expr::Value(Value::Int(v)));
+    [
+        filter.cloned(),
+        lo.map(|v| bound(BinaryOperator::GtEq, v)),
+        hi.map(|v| bound(BinaryOperator::LtEq, v)),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|a, b| op(a, BinaryOperator::And, b))
+}
+
 /// `SELECT MIN(key) AS lo, MAX(key) AS hi`: the range a level-0 grid covers.
 pub fn key_range_query(table_name: &str, key: &str, filter: Option<&Expr>) -> Select {
     let k = || column(Some(table_name), key);
@@ -198,6 +219,49 @@ mod tests {
                 kind: ColumnKind::Decimal { scale: 2 },
             },
         ]
+    }
+
+    #[test]
+    fn a_lane_bounds_its_keys() {
+        let lane = within_keys("orders", "id", None, Some(5_001), Some(10_000));
+        let select = fingerprint_query(
+            &MySqlNormal,
+            "orders",
+            "id",
+            &columns(),
+            &Segments::Grid {
+                lo: 1,
+                width: 1_000,
+            },
+            lane.as_ref(),
+        );
+        let mut r = Renderer::new(MySqlNormal.dialect());
+        select.render(&mut r);
+        let (sql, params) = r.finish();
+        assert!(
+            sql.contains("WHERE ((`orders`.`id` >= ?) AND (`orders`.`id` <= ?))"),
+            "{sql}"
+        );
+        assert_eq!(params[3..], [Value::Int(5_001), Value::Int(10_000)]);
+
+        // Open ends add nothing.
+        assert!(within_keys("orders", "id", None, None, None).is_none());
+        let filter = op(
+            column(Some("orders"), "state"),
+            BinaryOperator::Eq,
+            column(Some("orders"), "wanted"),
+        );
+        let lane = within_keys("orders", "id", Some(&filter), None, Some(9));
+        let sql = render(
+            &key_range_query("orders", "id", lane.as_ref()),
+            &PostgresNormal,
+        );
+        assert!(
+            sql.ends_with(
+                r#"WHERE (("orders"."state" = "orders"."wanted") AND ("orders"."id" <= $1))"#
+            ),
+            "{sql}"
+        );
     }
 
     #[test]

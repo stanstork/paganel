@@ -118,14 +118,16 @@ mod tests {
         )
     }
 
-    /// One drift run over every pair, each set to `mode` and `leaf_rows`.
-    async fn drift(ppl: &str, mode: BlockMode, leaf_rows: u64) -> DriftRun {
+    /// One drift run over every pair, each set to `mode`, `leaf_rows` and
+    /// `lanes`.
+    async fn drift(ppl: &str, mode: BlockMode, leaf_rows: u64, lanes: usize) -> DriftRun {
         let doc = parse(ppl).expect("parse");
         let env = Arc::new(EnvContext::empty());
         let mut plan = ExecutionPlan::build(&doc, env.clone()).expect("plan");
         for pair in &mut plan.pairs {
             pair.block.mode = mode;
             pair.block.leaf_rows = leaf_rows;
+            pair.block.lanes = lanes;
         }
         let state = VerifyState::open_default().expect("state");
         let (targets, _) = discover_targets(&plan, &state, &[]).await.expect("targets");
@@ -165,7 +167,7 @@ mod tests {
         seed(table).await;
         let ppl = config(table, true);
 
-        let clean = drift(&ppl, BlockMode::Blocks, 5).await;
+        let clean = drift(&ppl, BlockMode::Blocks, 5, 1).await;
         for t in &clean.tables {
             assert_eq!(
                 t.result,
@@ -186,8 +188,8 @@ mod tests {
         assert!(block.segments > 0);
 
         tamper(table).await;
-        let blocks = drift(&ppl, BlockMode::Blocks, 5).await;
-        let full = drift(&ppl, BlockMode::Full, 5).await;
+        let blocks = drift(&ppl, BlockMode::Blocks, 5, 1).await;
+        let full = drift(&ppl, BlockMode::Full, 5, 1).await;
 
         for (b, f) in blocks.tables.iter().zip(&full.tables) {
             assert_eq!(summary(b), summary(f), "{}", b.pipeline);
@@ -221,8 +223,8 @@ mod tests {
         tamper(table).await;
         let ppl = config(table, false);
 
-        let auto = drift(&ppl, BlockMode::Auto, 5).await;
-        let full = drift(&ppl, BlockMode::Full, 5).await;
+        let auto = drift(&ppl, BlockMode::Auto, 5, 1).await;
+        let full = drift(&ppl, BlockMode::Full, 5, 1).await;
         assert_eq!(summary(&auto.tables[0]), summary(&full.tables[0]));
 
         let block = auto.tables[0].block.clone().expect("block report");
@@ -237,11 +239,34 @@ mod tests {
         );
         assert_eq!(block.rows_read, [ROWS, ROWS], "a full read of both sides");
 
-        let refused = drift(&ppl, BlockMode::Blocks, 5).await;
+        let refused = drift(&ppl, BlockMode::Blocks, 5, 1).await;
         let message = refused.tables[0].message.clone().unwrap_or_default();
         assert!(
             message.contains("block mode") && message.contains("ratio"),
             "{message}"
         );
+    }
+
+    /// Lanes share level 0 and the narrowing queries out over several
+    /// sessions per side; the answer and the work done stay the same. Three
+    /// lanes, so the segments don't divide evenly.
+    #[traced_test]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lanes_find_what_one_lane_finds() {
+        let table = "blk_orders_lanes";
+        seed(table).await;
+        tamper(table).await;
+        let ppl = config(table, true);
+
+        let one = drift(&ppl, BlockMode::Blocks, 5, 1).await;
+        let three = drift(&ppl, BlockMode::Blocks, 5, 3).await;
+
+        for (a, b) in one.tables.iter().zip(&three.tables) {
+            assert_eq!(summary(a), summary(b), "{}", a.pipeline);
+            assert_eq!(a.block, b.block, "{}", a.pipeline);
+        }
+        assert_eq!(summary(&three.tables[0]).3, [1, 3, 1]);
+        let block = three.tables[0].block.clone().expect("block report");
+        assert!(block.rounds > 0, "{block:?}");
     }
 }

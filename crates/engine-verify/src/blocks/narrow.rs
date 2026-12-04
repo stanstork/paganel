@@ -1,13 +1,14 @@
 use super::{
     BlockStats, KeyRange, Narrowed,
+    lanes::Lanes,
     plan::{column_plan, normal_sql},
     segments::{Grid, Segment, differing, merge, split},
-    side::{DEFAULT_QUERY_WAIT, Probe, Side, TIMEOUT_MARGIN},
+    side::{DEFAULT_QUERY_WAIT, Probe, TIMEOUT_MARGIN},
 };
-use crate::{error::VerifyError, pair::SideSpecs};
-use connectors::sql::{checksum::Segments, metadata::table::TableMetadata};
+use crate::{error::VerifyError, pair::SideSpecs, profile::BlockProfile};
+use connectors::sql::metadata::table::TableMetadata;
 use engine_core::{drivers::DriverRef, plan::pair::PairSpec};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 use tracing::info;
 
 pub(super) async fn narrow(
@@ -15,9 +16,17 @@ pub(super) async fn narrow(
     specs: &SideSpecs,
     source_meta: &TableMetadata,
     target_meta: &TableMetadata,
-    source_driver: &DriverRef,
-    target_driver: &DriverRef,
+    source_drivers: &[DriverRef],
+    target_drivers: &[DriverRef],
+    profile: &mut BlockProfile,
 ) -> Result<Narrowed, VerifyError> {
+    let (Some(source_driver), Some(target_driver)) =
+        (source_drivers.first(), target_drivers.first())
+    else {
+        return Err(VerifyError::InitializationError(
+            "block mode needs a session per side".into(),
+        ));
+    };
     let plan = match column_plan(
         specs,
         source_meta,
@@ -33,18 +42,18 @@ pub(super) async fn narrow(
         .block
         .statement_timeout
         .map_or(DEFAULT_QUERY_WAIT, |t| t + TIMEOUT_MARGIN);
-    let source = Side::new(
+    let source = Lanes::new(
         "source",
-        source_driver,
+        source_drivers,
         &spec.source,
         source_meta,
         &specs.source,
         plan.source,
         wait,
     )?;
-    let target = Side::new(
+    let target = Lanes::new(
         "target",
-        target_driver,
+        target_drivers,
         &spec.target,
         target_meta,
         &specs.target,
@@ -53,16 +62,19 @@ pub(super) async fn narrow(
     )?;
 
     // Pre-flight: the SQL must say what the reader says.
+    let mut mark = Instant::now();
     let (a, b) = tokio::try_join!(
-        source.preflight(&plan.families),
-        target.preflight(&plan.families)
+        source.first().preflight(&plan.families),
+        target.first().preflight(&plan.families)
     )?;
+    profile.preflight = lap(&mut mark);
     if let Some(reason) = a.or(b) {
         return Ok(Narrowed::Fallback(format!("pre-flight: {reason}")));
     }
 
     // Level 0 covers both sides' key ranges.
-    let (a, b) = tokio::try_join!(source.key_range(), target.key_range())?;
+    let (a, b) = tokio::try_join!(source.first().key_range(), target.first().key_range())?;
+    profile.probe = lap(&mut mark);
     let (lo, hi) = match (a, b) {
         (Probe::Unsupported(reason), _) | (_, Probe::Unsupported(reason)) => {
             return Ok(Narrowed::Fallback(reason));
@@ -73,11 +85,8 @@ pub(super) async fn narrow(
     };
 
     let grid = Grid::new(lo, hi);
-    let level0 = Segments::Grid {
-        lo: grid.lo,
-        width: grid.width,
-    };
-    let (a, b) = tokio::try_join!(source.fingerprints(&level0), target.fingerprints(&level0))?;
+    let (a, b) = tokio::try_join!(source.level0(&grid), target.level0(&grid))?;
+    profile.level0 = lap(&mut mark);
 
     let mut stats = BlockStats {
         rows: [
@@ -93,8 +102,10 @@ pub(super) async fn narrow(
     if !current.is_empty() && !spec.grace.is_zero() {
         info!(pair = %spec.name, segments = current.len(), grace = ?spec.grace, "re-checking differing segments after grace");
         tokio::time::sleep(spec.grace).await;
+        mark = Instant::now();
         let ranges: Vec<KeyRange> = current.iter().map(|s| s.range).collect();
         current = recompare(&source, &target, &ranges, &mut stats).await?;
+        profile.rounds += lap(&mut mark);
     }
 
     // Wide differences: narrowing would only add round trips.
@@ -121,7 +132,9 @@ pub(super) async fn narrow(
         if children.is_empty() {
             break;
         }
+        mark = Instant::now();
         current = recompare(&source, &target, &children, &mut stats).await?;
+        profile.rounds += lap(&mut mark);
     }
 
     Ok(finish(leaves, stats))
@@ -129,22 +142,12 @@ pub(super) async fn narrow(
 
 /// Fingerprint `segments` again on both sides; keep those that still differ.
 async fn recompare(
-    source: &Side<'_>,
-    target: &Side<'_>,
+    source: &Lanes<'_>,
+    target: &Lanes<'_>,
     ranges: &[KeyRange],
     stats: &mut BlockStats,
 ) -> Result<Vec<Segment>, VerifyError> {
-    let segments = Segments::Ranges(
-        ranges
-            .iter()
-            .enumerate()
-            .map(|(i, &(lo, hi))| (i as i64, lo, hi))
-            .collect(),
-    );
-    let (a, b) = tokio::try_join!(
-        source.fingerprints(&segments),
-        target.fingerprints(&segments)
-    )?;
+    let (a, b) = tokio::try_join!(source.ranges(ranges), target.ranges(ranges))?;
     stats.rounds += 1;
     stats.segments += ranges.len() as u64;
     differing(&a, &b, |id| {
@@ -162,4 +165,11 @@ fn finish(ranges: Vec<KeyRange>, mut stats: BlockStats) -> Narrowed {
     } else {
         Narrowed::Leaves { ranges, stats }
     }
+}
+
+/// The time since `mark`, restarting it.
+fn lap(mark: &mut Instant) -> std::time::Duration {
+    let elapsed = mark.elapsed();
+    *mark = Instant::now();
+    elapsed
 }

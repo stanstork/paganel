@@ -21,6 +21,9 @@ use std::{collections::BTreeMap, time::Duration};
 /// How long a pair waits before re-reading the keys that differ.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(30);
 
+/// Most block-mode sessions a pair opens per side.
+pub const MAX_LANES: usize = 16;
+
 /// A `pair` block, resolved.
 #[derive(Debug, Clone)]
 pub struct PairSpec {
@@ -67,6 +70,8 @@ pub struct BlockOptions {
     pub leaf_rows: u64,
     /// Per-statement limit on each side's block-mode session; `None` for none.
     pub statement_timeout: Option<Duration>,
+    /// Sessions per side that fingerprint in parallel.
+    pub lanes: usize,
 }
 
 impl Default for BlockOptions {
@@ -75,6 +80,7 @@ impl Default for BlockOptions {
             mode: BlockMode::default(),
             leaf_rows: 10_000,
             statement_timeout: Some(Duration::from_secs(600)),
+            lanes: 1,
         }
     }
 }
@@ -142,6 +148,16 @@ impl PlanBuilder {
                 "leaf_rows" => match self.eval_with_definitions(&attr.value)? {
                     Value::Int(n) if n > 0 => options.leaf_rows = n as u64,
                     _ => return Err(err("`leaf_rows` must be a positive number".into())),
+                },
+                "lanes" => match self.eval_with_definitions(&attr.value)? {
+                    Value::Int(n) if (1..=MAX_LANES as i64).contains(&n) => {
+                        options.lanes = n as usize;
+                    }
+                    _ => {
+                        return Err(err(format!(
+                            "`lanes` must be a number from 1 to {MAX_LANES}"
+                        )));
+                    }
                 },
                 "timeout" => {
                     let Value::String(s) = self.eval_with_definitions(&attr.value)? else {
@@ -478,13 +494,14 @@ mod tests {
         assert_eq!(plan.pairs[0].block, BlockOptions::default());
         assert_eq!(plan.pairs[0].block.mode, BlockMode::Auto);
         assert_eq!(plan.pairs[0].block.leaf_rows, 10_000);
+        assert_eq!(plan.pairs[0].block.lanes, 1);
         assert_eq!(
             plan.pairs[0].block.statement_timeout,
             Some(Duration::from_secs(600))
         );
 
         let plan = build(&pair_with(
-            r#"mode = "blocks"  leaf_rows = 500  timeout = "2m""#,
+            r#"mode = "blocks"  leaf_rows = 500  timeout = "2m"  lanes = 4"#,
         ))
         .unwrap();
         assert_eq!(
@@ -493,6 +510,7 @@ mod tests {
                 mode: BlockMode::Blocks,
                 leaf_rows: 500,
                 statement_timeout: Some(Duration::from_secs(120)),
+                lanes: 4,
             }
         );
 
@@ -511,6 +529,14 @@ mod tests {
             (
                 pair_with("leaf_rows = 0"),
                 "`leaf_rows` must be a positive number",
+            ),
+            (
+                pair_with("lanes = 0"),
+                "`lanes` must be a number from 1 to 16",
+            ),
+            (
+                pair_with("lanes = 17"),
+                "`lanes` must be a number from 1 to 16",
             ),
             (
                 pair_with("timeout = 30"),

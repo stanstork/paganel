@@ -20,7 +20,12 @@ pub(super) struct Segment {
 pub(super) struct Grid {
     pub(super) lo: i64,
     pub(super) width: i64,
+    /// Segments from `lo` to the probed maximum: 0 to `count - 1`.
+    pub(super) count: i64,
 }
+
+/// One lane's keys, closed; `None` leaves that end open.
+pub(super) type KeyBounds = (Option<i64>, Option<i64>);
 
 impl Grid {
     pub(super) fn new(lo: i64, hi: i64) -> Self {
@@ -29,6 +34,7 @@ impl Grid {
         Self {
             lo,
             width: i64::try_from(width).unwrap_or(i64::MAX),
+            count: i64::try_from((span + width - 1) / width).unwrap_or(1),
         }
     }
 
@@ -43,6 +49,24 @@ impl Grid {
             i64::try_from(start).ok()?,
             i64::try_from(end.min(i128::from(i64::MAX))).ok()?,
         ))
+    }
+
+    /// Whole segments per lane, in key order. The first lane's lower end and
+    /// the last lane's upper end stay open, so rows written after the probe
+    /// still land in a lane.
+    pub(super) fn lanes(&self, lanes: usize) -> Vec<KeyBounds> {
+        let n = i64::try_from(lanes)
+            .unwrap_or(1)
+            .clamp(1, self.count.max(1));
+        (0..n)
+            .map(|i| {
+                let first = i * self.count / n;
+                let last = (i + 1) * self.count / n - 1;
+                let lo = (i > 0).then(|| self.range(first).map(|r| r.0)).flatten();
+                let hi = (i < n - 1).then(|| self.range(last).map(|r| r.1)).flatten();
+                (lo, hi)
+            })
+            .collect()
     }
 }
 
@@ -122,6 +146,33 @@ mod tests {
     }
 
     #[test]
+    fn lanes_take_whole_segments_and_leave_the_outer_ends_open() {
+        let grid = Grid::new(1, 10_000_000);
+        assert_eq!(grid.count, 1_000);
+        assert_eq!(grid.lanes(1), [(None, None)]);
+        assert_eq!(
+            grid.lanes(4),
+            [
+                (None, Some(2_500_000)),
+                (Some(2_500_001), Some(5_000_000)),
+                (Some(5_000_001), Some(7_500_000)),
+                (Some(7_500_001), None),
+            ]
+        );
+
+        // Uneven: 1,000 segments in 3 lanes, no gaps or overlaps.
+        let three = grid.lanes(3);
+        for pair in three.windows(2) {
+            assert_eq!(pair[0].1.map(|h| h + 1), pair[1].0);
+        }
+
+        // Never more lanes than segments.
+        assert_eq!(Grid::new(5, 7).lanes(16).len(), 3);
+        assert_eq!(Grid::new(5, 5).lanes(4), [(None, None)]);
+        assert_eq!(Grid::new(i64::MIN, i64::MAX).lanes(2).len(), 2);
+    }
+
+    #[test]
     fn split_covers_the_range_without_gaps() {
         for range in [(1, 10_000), (0, 31), (5, 5), (i64::MAX - 100, i64::MAX)] {
             let parts = split(range);
@@ -156,7 +207,11 @@ mod tests {
         };
         let source = BTreeMap::from([(0, h(0, 10, 1)), (1, h(1, 10, 2)), (2, h(2, 10, 3))]);
         let target = BTreeMap::from([(0, h(0, 10, 1)), (1, h(1, 9, 2)), (3, h(3, 4, 4))]);
-        let grid = Grid { lo: 0, width: 10 };
+        let grid = Grid {
+            lo: 0,
+            width: 10,
+            count: 10,
+        };
 
         let found = differing(&source, &target, |s| grid.range(s)).unwrap();
         assert_eq!(
