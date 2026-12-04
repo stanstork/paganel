@@ -33,6 +33,7 @@ pub(super) struct Side<'a> {
     pub(super) filter: Option<&'a SqlFilter>,
     pub(super) filter_expr: Option<Expr>,
     pub(super) columns: Vec<NormalColumn>,
+    pub(super) key: NormalColumn,
     pub(super) wait: Duration,
 }
 
@@ -55,6 +56,16 @@ impl<'a> Side<'a> {
     ) -> Result<Self, VerifyError> {
         let filter_expr = checksum::filter_expr(side.filter.as_ref())
             .map_err(|e| VerifyError::InitializationError(format!("{name} filter: {e}")))?;
+        let key = spec
+            .key_columns
+            .first()
+            .and_then(|k| columns.iter().find(|c| &c.name == k))
+            .cloned()
+            .ok_or_else(|| {
+                VerifyError::InitializationError(format!(
+                    "{name} side: the first key is not compared"
+                ))
+            })?;
         Ok(Self {
             name,
             driver,
@@ -65,12 +76,13 @@ impl<'a> Side<'a> {
             filter: side.filter.as_ref(),
             filter_expr,
             columns,
+            key,
             wait,
         })
     }
 
     pub(super) fn key(&self) -> &str {
-        &self.spec.key_columns[0]
+        &self.key.name
     }
 
     pub(super) async fn query(&self, select: &Select) -> Result<Vec<Record>, VerifyError> {
@@ -95,17 +107,15 @@ impl<'a> Side<'a> {
             return Ok(Probe::Empty);
         };
 
-        Ok(
-            match (parse_i64(row.value("lo")), parse_i64(row.value("hi"))) {
-                (Ok(Some(lo)), Ok(Some(hi))) => Probe::Range(lo, hi),
-                (Err(v), _) | (_, Err(v)) => Probe::Unsupported(format!(
-                    "{} key {} reaches {v}, outside the signed 64-bit range block mode segments",
-                    self.name,
-                    self.key()
-                )),
-                _ => Probe::Empty,
-            },
-        )
+        let number =
+            |column| checksum::number_of(self.key.kind, row.value(column).unwrap_or(&Value::Null));
+        Ok(match (number("lo"), number("hi")) {
+            (Ok(Some(lo)), Ok(Some(hi))) => Probe::Range(lo, hi),
+            (Err(v), _) | (_, Err(v)) => {
+                Probe::Unsupported(format!("{} key {} reaches {v}", self.name, self.key()))
+            }
+            _ => Probe::Empty,
+        })
     }
 
     /// Count and fingerprint per segment, in one query, over this side's
@@ -115,12 +125,18 @@ impl<'a> Side<'a> {
         segments: &Segments,
         (lo, hi): KeyBounds,
     ) -> Result<Vec<SegmentHash>, VerifyError> {
-        let filter =
-            checksum::within_keys(self.table, self.key(), self.filter_expr.as_ref(), lo, hi);
+        let bound = |n| checksum::bound_of(self.key.kind, n);
+        let filter = checksum::within_keys(
+            self.table,
+            self.key(),
+            self.filter_expr.as_ref(),
+            lo.map(bound),
+            hi.map(bound),
+        );
         let select = checksum::fingerprint_query(
             self.sql,
             self.table,
-            self.key(),
+            &self.key,
             &self.columns,
             segments,
             filter.as_ref(),
@@ -138,14 +154,5 @@ impl<'a> Side<'a> {
                 })
             })
             .collect()
-    }
-}
-
-fn parse_i64(value: Option<&Value>) -> Result<Option<i64>, String> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Int(i)) => Ok(Some(*i)),
-        Some(Value::UInt(u)) => i64::try_from(*u).map(Some).map_err(|_| u.to_string()),
-        Some(other) => Err(format!("{other:?}")),
     }
 }

@@ -7,7 +7,7 @@ pub(crate) use specs::SideSpecs;
 
 use crate::{
     VerifyProgress,
-    blocks::{self, KeyRange, Narrowed},
+    blocks::{self, LeafRanges, Narrowed},
     diff::MAX_RECHECK_KEYS,
     error::VerifyError,
     profile,
@@ -146,7 +146,7 @@ async fn diff_rows(
     hash_log: &RowHashLog,
     pipeline: &str,
     progress: &mut dyn VerifyProgress,
-    ranges: Option<&[KeyRange]>,
+    ranges: Option<&LeafRanges>,
     start: Instant,
 ) -> Result<TableReport, VerifyError> {
     let spec = sides.spec;

@@ -9,7 +9,7 @@ use crate::{error::VerifyError, pair::SideSpecs, profile::BlockProfile};
 use connectors::{session::SessionSettings, sql::metadata::table::TableMetadata};
 use engine_core::{drivers::DriverRef, plan::pair::PairSpec};
 use futures_util::future::try_join_all;
-use model::execution::connection::Connection;
+use model::{core::value::Value, execution::connection::Connection};
 use std::time::Instant;
 use tracing::info;
 
@@ -31,10 +31,18 @@ pub(crate) struct BlockStats {
 pub(crate) enum Narrowed {
     Match(BlockStats),
     Leaves {
-        ranges: Vec<KeyRange>,
+        ranges: LeafRanges,
         stats: BlockStats,
     },
     Fallback(String),
+}
+
+/// The key ranges left to read, as each side binds them: the same ranges,
+/// as key values of each side's own type.
+#[derive(Debug)]
+pub(crate) struct LeafRanges {
+    pub source: Vec<(Value, Value)>,
+    pub target: Vec<(Value, Value)>,
 }
 
 pub(crate) struct BlockRun {

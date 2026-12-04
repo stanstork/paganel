@@ -85,8 +85,35 @@ impl NormalSql for MySqlNormal {
         }))
     }
 
-    fn int_key_type(&self) -> &'static str {
-        "SIGNED"
+    fn key_type(&self, kind: ColumnKind) -> &'static str {
+        match kind {
+            // Compares with DATETIME and TIMESTAMP alike (a TIMESTAMP in the
+            // session's UTC).
+            ColumnKind::Timestamp | ColumnKind::TimestampTz => "DATETIME(6)",
+            ColumnKind::Date => "DATE",
+            _ => "SIGNED",
+        }
+    }
+
+    fn key_number(&self, kind: ColumnKind, column: Expr) -> Expr {
+        match kind {
+            // A TIMESTAMP is read in the session's UTC.
+            ColumnKind::Timestamp | ColumnKind::TimestampTz => func(
+                "TIMESTAMPDIFF",
+                vec![
+                    Expr::Literal("MICROSECOND".into()),
+                    text("1970-01-01 00:00:00"),
+                    column,
+                ],
+            ),
+            // TO_DAYS('1970-01-01') is 719528.
+            ColumnKind::Date => Expr::BinaryOp(Box::new(BinaryOp {
+                left: func("TO_DAYS", vec![column]),
+                op: BinaryOperator::Minus,
+                right: Expr::Literal("719528".into()),
+            })),
+            _ => column,
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::pair::SideSpecs;
 use connectors::sql::{
-    checksum::{self, ColumnKind, MySqlNormal, NormalColumn, NormalSql, PostgresNormal},
+    checksum::{self, ColumnKind, KeyScale, MySqlNormal, NormalColumn, NormalSql, PostgresNormal},
     metadata::table::TableMetadata,
 };
 use engine_core::drivers::DriverRef;
@@ -51,10 +51,11 @@ pub(super) fn column_plan(
         families.push(family);
     }
 
-    let key =
-        specs.source.key_columns.first().ok_or_else(|| {
-            "table has no key columns; block mode requires an integer key".to_owned()
-        })?;
+    let key = specs
+        .source
+        .key_columns
+        .first()
+        .ok_or_else(|| "table has no key columns; block mode requires a key".to_owned())?;
     let key_index = specs
         .source
         .column_order
@@ -62,9 +63,14 @@ pub(super) fn column_plan(
         .position(|c| c == key)
         .ok_or_else(|| format!("key column {key} is not compared"))?;
 
-    if source[key_index].kind != ColumnKind::Int || target[key_index].kind != ColumnKind::Int {
+    // The key segments as a number: an integer, microseconds for any
+    // timestamp type, days for a date. The key is a compared column, so its
+    // two sides already share a family, and so a scale.
+    if KeyScale::of(source[key_index].kind).is_none()
+        || KeyScale::of(target[key_index].kind).is_none()
+    {
         return Err(format!(
-            "the first key column {key} is not an integer; block mode segments integer keys only"
+            "the first key column {key} is not an integer, a date or a timestamp; block mode segments those keys only"
         ));
     }
 

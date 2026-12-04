@@ -289,7 +289,12 @@ mod tests {
         kinds: &[NormalColumn],
         segments: &Segments,
     ) -> Vec<checksum::SegmentHash> {
-        let select = fingerprint_query(sql, "blk_corpus", "id", kinds, segments, None);
+        // The integer key isn't among the compared columns.
+        let key = NormalColumn {
+            name: "id".into(),
+            kind: checksum::ColumnKind::Int,
+        };
+        let select = fingerprint_query(sql, "blk_corpus", &key, kinds, segments, None);
         let (query, params) = render(&select, sql);
         let rows = dispatch_driver!(driver, |d| d.query_params(&query, &params).await)
             .unwrap_or_else(|e| panic!("{query}: {e}"));

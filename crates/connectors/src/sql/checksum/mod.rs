@@ -1,9 +1,11 @@
 mod expr;
+mod key;
 mod mysql;
 mod postgres;
 mod query;
 mod result;
 
+pub use key::{KeyScale, bound_of, number_of};
 pub use mysql::MySqlNormal;
 pub use postgres::PostgresNormal;
 pub use query::{filter_expr, fingerprint_query, key_range_query, normal_select, within_keys};
@@ -88,8 +90,12 @@ pub trait NormalSql: Send + Sync {
     /// unsigned 64-bit integer, modulo 2^64.
     fn fold(&self, hex16: Expr) -> Expr;
 
-    /// SQL type for a bound integer key inside a `VALUES` list.
-    fn int_key_type(&self) -> &'static str;
+    /// SQL type a key bound of `kind` is cast to inside a `VALUES` list;
+    /// `ColumnKind::Int` also types the segment numbers.
+    fn key_type(&self, kind: ColumnKind) -> &'static str;
+
+    /// The first key as the number level 0 segments.
+    fn key_number(&self, kind: ColumnKind, column: Expr) -> Expr;
 
     /// Length in bytes of a text expression.
     fn byte_length(&self, text: Expr) -> Expr {
