@@ -9,13 +9,20 @@ use connectors::sql::{
 };
 use engine_core::{drivers::DriverRef, plan::pair::PairSide};
 use futures_util::future::try_join_all;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 /// One side's block-mode sessions, fingerprinting in parallel. The first
 /// session also runs the pre-flight, the key probe and the leaf read.
 pub(super) struct Lanes<'a> {
     first: Side<'a>,
     rest: Vec<Side<'a>>,
+    /// Fingerprint queries finished so far, for progress lines.
+    done: AtomicUsize,
 }
 
 impl<'a> Lanes<'a> {
@@ -40,11 +47,26 @@ impl<'a> Lanes<'a> {
             .collect::<Result<_, _>>()?;
         let first = Side::new(name, first_driver, side, meta, spec, columns, wait)?;
 
-        Ok(Self { first, rest })
+        Ok(Self {
+            first,
+            rest,
+            done: AtomicUsize::new(0),
+        })
     }
 
     pub(super) fn first(&self) -> &Side<'a> {
         &self.first
+    }
+
+    /// Fingerprint queries this side has finished, over all phases.
+    pub(super) fn done(&self) -> usize {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    /// Queries [`Self::level0`] runs: one per lane, but never more lanes than
+    /// segments.
+    pub(super) fn level0_queries(&self, grid: &Grid) -> usize {
+        grid.lanes(self.len()).len()
     }
 
     /// Level 0, one query per lane, each over a contiguous run of whole
@@ -60,7 +82,7 @@ impl<'a> Lanes<'a> {
         let parts = try_join_all(
             self.all()
                 .zip(grid.lanes(self.len()))
-                .map(|(side, keys)| side.fingerprint(&segments, keys)),
+                .map(|(side, keys)| self.counted(side.fingerprint(&segments, keys))),
         )
         .await?;
         Ok(by_segment(parts))
@@ -89,12 +111,19 @@ impl<'a> Lanes<'a> {
                         .map(|(i, &(lo, hi))| ((base + i) as i64, lo, hi))
                         .collect(),
                 );
-                hashes.extend(side.fingerprint(&query, (None, None)).await?);
+                hashes.extend(self.counted(side.fingerprint(&query, (None, None))).await?);
             }
             Ok::<_, VerifyError>(hashes)
         }))
         .await?;
         Ok(by_segment(parts))
+    }
+
+    /// `query`, counted in [`Self::done`] once it finishes.
+    async fn counted<T>(&self, query: impl Future<Output = T>) -> T {
+        let result = query.await;
+        self.done.fetch_add(1, Ordering::Relaxed);
+        result
     }
 
     fn all(&self) -> impl Iterator<Item = &Side<'a>> {
