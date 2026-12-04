@@ -6,7 +6,7 @@ mod result;
 
 pub use mysql::MySqlNormal;
 pub use postgres::PostgresNormal;
-pub use query::{filter_expr, fingerprint_query, key_range_query, normal_select};
+pub use query::{filter_expr, fingerprint_query, key_range_query, normal_select, within_keys};
 pub use result::parse_segment_hash;
 
 use crate::sql::metadata::column::ColumnMetadata;

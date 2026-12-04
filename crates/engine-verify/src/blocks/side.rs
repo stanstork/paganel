@@ -1,4 +1,4 @@
-use super::{MAX_RANGES_PER_QUERY, plan::normal_sql};
+use super::{plan::normal_sql, segments::KeyBounds};
 use crate::{HashSpec, error::VerifyError};
 use connectors::{
     sql::{
@@ -14,7 +14,7 @@ use query_builder::{
     ast::{expr::Expr, select::Select},
     renderer::{Render, Renderer},
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 /// The client waits this much longer than the statement timeout, so the
 /// server's own limit fires first, with its clearer error.
@@ -108,40 +108,36 @@ impl<'a> Side<'a> {
         )
     }
 
-    /// Count and fingerprint per segment.
-    pub(super) async fn fingerprints(
+    /// Count and fingerprint per segment, in one query, over this side's
+    /// rows with keys within `keys`.
+    pub(super) async fn fingerprint(
         &self,
         segments: &Segments,
-    ) -> Result<BTreeMap<i64, SegmentHash>, VerifyError> {
-        let parts: Vec<Segments> = match segments {
-            Segments::Grid { .. } => vec![segments.clone()],
-            Segments::Ranges(ranges) => ranges
-                .chunks(MAX_RANGES_PER_QUERY)
-                .map(|c| Segments::Ranges(c.to_vec()))
-                .collect(),
-        };
+        (lo, hi): KeyBounds,
+    ) -> Result<Vec<SegmentHash>, VerifyError> {
+        let filter =
+            checksum::within_keys(self.table, self.key(), self.filter_expr.as_ref(), lo, hi);
+        let select = checksum::fingerprint_query(
+            self.sql,
+            self.table,
+            self.key(),
+            &self.columns,
+            segments,
+            filter.as_ref(),
+        );
 
-        let mut out = BTreeMap::new();
-        for part in parts {
-            let select = checksum::fingerprint_query(
-                self.sql,
-                self.table,
-                self.key(),
-                &self.columns,
-                &part,
-                self.filter_expr.as_ref(),
-            );
-            for row in self.query(&select).await? {
-                let hash = checksum::parse_segment_hash(&row).ok_or_else(|| {
+        self.query(&select)
+            .await?
+            .iter()
+            .map(|row| {
+                checksum::parse_segment_hash(row).ok_or_else(|| {
                     VerifyError::InitializationError(format!(
                         "{} side: unreadable fingerprint row {row:?}",
                         self.name
                     ))
-                })?;
-                out.insert(hash.seg, hash);
-            }
-        }
-        Ok(out)
+                })
+            })
+            .collect()
     }
 }
 

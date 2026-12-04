@@ -54,6 +54,7 @@ pub struct PairBlockJson {
     pub leaf_rows: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    pub lanes: usize,
 }
 
 #[derive(Serialize)]
@@ -110,6 +111,7 @@ impl From<&PairSpec> for PairJson {
                 },
                 leaf_rows: p.block.leaf_rows,
                 timeout_secs: p.block.statement_timeout.map(|t| t.as_secs()),
+                lanes: p.block.lanes,
             },
         }
     }
