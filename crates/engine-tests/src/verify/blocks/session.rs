@@ -54,6 +54,27 @@ mod tests {
         assert_eq!(text(rows[0].value("t")), "10min");
     }
 
+    /// A regular MySQL pool runs in UTC too, so a `TIMESTAMP` reads and
+    /// writes the same instants whatever the server's own zone. Three
+    /// queries, so the setup must survive the pool's resets.
+    #[traced_test]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_regular_mysql_pool_is_in_utc() {
+        use crate::harness::fixtures::MYSQL_SOURCE_URL;
+        use connectors::drivers::mysql::driver::MySqlDriver;
+
+        let mysql = MySqlDriver::connect(&MYSQL_SOURCE_URL)
+            .await
+            .expect("mysql");
+        for _ in 0..3 {
+            let rows = mysql
+                .query("SELECT @@session.time_zone AS tz")
+                .await
+                .expect("query");
+            assert_eq!(text(rows[0].value("tz")), "+00:00");
+        }
+    }
+
     /// `key_ranges` keeps exactly the rows in its closed ranges. It also
     /// reads `table_metadata` on the one-connection pool, so it hangs
     /// without the introspector fix.

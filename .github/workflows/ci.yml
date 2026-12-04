@@ -145,6 +145,11 @@ jobs:
                     sleep 2
                   done
 
+            # Off UTC on purpose: Paganel sets UTC on its own sessions, so a test
+            # that depends on the server's zone fails here instead of passing.
+            - name: Run MySQL in a non-UTC zone
+              run: mysql -h 127.0.0.1 -P 3306 -uroot -proot -e "SET GLOBAL time_zone = '+05:00'"
+
             - name: Setup PostgreSQL (user + db + grants)
               env:
                   PGPASSWORD: postgres

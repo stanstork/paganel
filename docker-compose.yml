@@ -9,7 +9,9 @@ services:
     image: mysql:8
     # `LOAD DATA LOCAL INFILE` is the MySQL fast path. Without it every write
     # silently falls back to plain INSERTs.
-    command: ["--local-infile=1"]
+    # `--default-time-zone`: off UTC on purpose, as in CI. Paganel sets UTC
+    # on its own sessions, so a test that depends on the server's zone fails.
+    command: ["--local-infile=1", "--default-time-zone=+05:00"]
     environment:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: sakila
