@@ -1,7 +1,7 @@
 use super::SegmentHash;
 use model::{core::value::Value, records::Record};
 
-/// Read one row of [`fingerprint_query`]'s result.
+/// Read one row of [`fingerprint_query`](super::fingerprint_query)'s result.
 pub fn parse_segment_hash(record: &Record) -> Option<SegmentHash> {
     Some(SegmentHash {
         seg: i64::try_from(integer(record.value("seg")?)?).ok()?,
