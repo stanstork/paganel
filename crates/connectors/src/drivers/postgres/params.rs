@@ -92,6 +92,7 @@ impl ToSql for FlexLiteral {
             Type::FLOAT4 => raw.parse::<f32>()?.to_sql(ty, out),
             Type::FLOAT8 => raw.parse::<f64>()?.to_sql(ty, out),
             Type::NUMERIC => PgNumeric(BigDecimal::from_str(raw)?).to_sql(ty, out),
+            Type::UUID => uuid::Uuid::parse_str(raw)?.to_sql(ty, out),
             _ => self.0.to_sql(ty, out),
         }
     }
@@ -107,6 +108,7 @@ impl ToSql for FlexLiteral {
                     | Type::FLOAT4
                     | Type::FLOAT8
                     | Type::NUMERIC
+                    | Type::UUID
             )
     }
     to_sql_checked!();

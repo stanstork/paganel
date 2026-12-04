@@ -30,7 +30,6 @@ pub enum ColumnKind {
     /// A UTC instant: MySQL `TIMESTAMP` (read in the session's UTC),
     /// Postgres `timestamptz`.
     TimestampTz,
-    Uuid,
     Binary,
 }
 
@@ -42,7 +41,6 @@ impl ColumnKind {
             ColumnKind::Text | ColumnKind::Enum => Family::Text,
             ColumnKind::Date => Family::Date,
             ColumnKind::Timestamp | ColumnKind::TimestampTz => Family::Timestamp,
-            ColumnKind::Uuid => Family::Uuid,
             ColumnKind::Binary => Family::Binary,
         }
     }

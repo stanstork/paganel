@@ -36,7 +36,8 @@ impl NormalSql for PostgresNormal {
             "date" => ColumnKind::Date,
             "timestamp without time zone" => ColumnKind::Timestamp,
             "timestamp with time zone" => ColumnKind::TimestampTz,
-            "uuid" => ColumnKind::Uuid,
+            // `uuid::text` is lowercase hyphenated, the reader's normal text.
+            "uuid" => ColumnKind::Text,
             "bytea" => ColumnKind::Binary,
             _ => return None,
         })
@@ -45,9 +46,7 @@ impl NormalSql for PostgresNormal {
     fn normal(&self, kind: ColumnKind, column: Expr) -> Expr {
         match kind {
             // `char(n)::text` strips the padding, as the reader does.
-            ColumnKind::Int | ColumnKind::Text | ColumnKind::Enum | ColumnKind::Uuid => {
-                cast(column, "text")
-            }
+            ColumnKind::Int | ColumnKind::Text | ColumnKind::Enum => cast(column, "text"),
             // Through integer, so NULL stays NULL (a `CASE WHEN c` would turn
             // it into '0').
             ColumnKind::Bool => cast(cast(column, "integer"), "text"),
