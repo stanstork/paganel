@@ -2,9 +2,14 @@ use crate::error::DriverError;
 use mysql_async::{Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts};
 use std::path::PathBuf;
 
+/// Run on every connection of a regular pool.
+const POOL_SETUP: &[&str] = &["SET time_zone = '+00:00'"];
+
 /// Build a connection pool from a URL.
 pub(crate) fn pool_from_url(url: &str) -> Result<Pool, DriverError> {
-    Ok(Pool::new(opts_from_url(url)?))
+    let opts = OptsBuilder::from_opts(opts_from_url(url)?)
+        .setup(POOL_SETUP.iter().map(|s| (*s).to_owned()).collect());
+    Ok(Pool::new(opts))
 }
 
 /// A pool of exactly one connection that runs `setup` on connect and again
