@@ -38,11 +38,13 @@ pub(crate) enum Narrowed {
 }
 
 /// The key ranges left to read, as each side binds them: the same ranges,
-/// as key values of each side's own type.
+/// as key values of each side's own type. `nulls`: the rows whose first key
+/// is NULL differ too, and are read as well.
 #[derive(Debug)]
 pub(crate) struct LeafRanges {
     pub source: Vec<(Value, Value)>,
     pub target: Vec<(Value, Value)>,
+    pub nulls: bool,
 }
 
 pub(crate) struct BlockRun {

@@ -1,0 +1,24 @@
+// Benchmark: pair over the synthetic table, block mode with leaf_rows = 1000,
+// so a 10,000-row level-0 segment is split once before it is read.
+//
+// Compares the MySQL source with its Postgres copy made by synthetic.ppl.
+// discount_pct is a FLOAT, which block mode doesn't compare; it is ignored in
+// every variant so the runs compare the same columns.
+
+connection "src" {
+    driver = "mysql"
+    url    = env("BENCH_SYNTH_MYSQL_URL")
+}
+
+connection "dst" {
+    driver = "postgres"
+    url    = env("BENCH_SYNTH_PG_URL")
+}
+
+pair "orders" {
+    source { connection = connection.src table = "orders" ignore = ["discount_pct"] }
+    target { connection = connection.dst table = "orders" ignore = ["discount_pct"] }
+    grace = "0s"
+    mode      = "blocks"
+    leaf_rows = 1000
+}

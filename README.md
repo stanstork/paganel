@@ -108,7 +108,7 @@ mapping, dependency ordering, resumability, or verification.
 
 - **Declarative pipelines** - PPL with SQL-inspired syntax
 - **Cryptographic verification** - Merkle tree receipts detect any difference between the destination and what was written
-- **Drift detection** - `pag drift` re-checks receipts, imported baselines (`pag state import`) and live source/target `pair`s, once or on an interval, naming the rows that changed
+- **Drift detection** - `pag drift` re-checks receipts, imported baselines (`pag state import`) and live source/target `pair`s, once or on an interval, naming the rows that changed. Pairs compare per-range fingerprints inside each database and read only the ranges that differ
 - **Notifications** - `hook` blocks post drift results to Slack or an HMAC-signed webhook
 - **Dry run** - `plan` shows output columns and types, the execution DAG, the exact DDL (`--ddl`), and duration/memory estimates
 - **Schema migration** - CREATE TABLE, indexes, foreign keys, ENUMs, sequences
@@ -621,7 +621,6 @@ Rough direction, no dates and no commitments:
 **Keeping data in sync**
 
 - Incremental verification, so drift doesn't re-read whole tables
-- Faster pair comparison, re-reading only the parts that differ
 - Repair: re-copy only the rows that differ
 - Change-data-capture, PostgreSQL first
 - Schema changes on the source handled during sync

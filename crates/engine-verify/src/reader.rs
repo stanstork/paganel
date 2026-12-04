@@ -2,7 +2,7 @@ use connectors::{
     sql::{
         filter::SqlFilter,
         metadata::table::TableMetadata,
-        request::{FetchRowsRequest, FetchRowsRequestBuilder},
+        request::{FetchRowsRequest, FetchRowsRequestBuilder, KeyRanges},
     },
     traits::reader::DataReader,
 };
@@ -16,7 +16,7 @@ pub struct TableReader {
     offset_strategy: Arc<dyn OffsetStrategy>,
     filter: Option<SqlFilter>,
     keys: Option<(String, Vec<Value>)>,
-    ranges: Option<(String, Vec<(Value, Value)>)>,
+    ranges: Option<KeyRanges>,
 }
 
 impl TableReader {
@@ -45,8 +45,8 @@ impl TableReader {
         self
     }
 
-    pub fn with_ranges(mut self, column: String, ranges: Vec<(Value, Value)>) -> Self {
-        self.ranges = Some((column, ranges));
+    pub fn with_ranges(mut self, ranges: KeyRanges) -> Self {
+        self.ranges = Some(ranges);
         self
     }
 
@@ -85,8 +85,8 @@ impl TableReader {
             request = request.in_clause(column.clone(), values.clone());
         }
 
-        if let Some((column, ranges)) = &self.ranges {
-            request = request.key_ranges(column.clone(), ranges.clone());
+        if let Some(ranges) = &self.ranges {
+            request = request.key_ranges(ranges.clone());
         }
 
         request.build()

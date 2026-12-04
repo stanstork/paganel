@@ -295,6 +295,41 @@ the destination, hashing every row, and diffing it against the receipt runs at
 roughly the migration's own rate (a sequential read plus a hash per row). See
 [verification.md](verification.md#storage-footprint).
 
+### Pairs
+
+`pag drift` on a `pair`, measured once, not with the throughput harness. The
+10M-row `synthetic` table on MySQL against its Postgres copy made by
+`pag apply`, on two `i4i.2xlarge` hosts (8 vCPU, local NVMe) running MySQL
+8.0 (buffer pool 2 GB) and Postgres 16 in Docker. Paganel ran on a laptop over
+home Wi-Fi, so reads are bound by that link
+(about 43,000 rows/s per side); block mode's level 0 runs inside the databases
+and isn't. `discount_pct`, a `FLOAT`, is ignored on both sides. All runs on one
+day, in this order; the Postgres copy was edited between them.
+
+| Postgres copy | Config | Result | Wall | Rows read per side | Peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| as copied | `mode = "full"` | match | 271.7 s | 10,000,000 | 181 MB |
+| as copied | block mode, `lanes = 4` | match | **52.5 s** | 0 | 47 MB |
+| as copied | block mode, 1 lane | match | 151.1 s | 0 | 45 MB |
+| 1 row changed | block mode, `lanes = 4` | 1 changed | **53.6 s** | 10,000 | 79 MB |
+| 101 rows changed, spread out | block mode, `lanes = 4` | 101 changed | 80.4 s | 1,000,000 | 147 MB |
+| the same | block mode, `lanes = 4`, `leaf_rows = 1000` | 101 changed | **58.0 s** | 31,300 | 89 MB |
+| 10,101 rows changed, in every segment | block mode, `lanes = 4` | 10,101 changed | 311.7 s | 10,000,000 | 194 MB |
+
+- **Level 0 sets the time of a clean check.** It took 149.8 s with one lane
+  and 51.7 s with four, almost all of it MySQL's query (Postgres's took 44 s
+  alone). Four lanes made it 2.9 times faster.
+- **Narrowing scales with lanes.** One round over 3,200 ranges took 6 s with
+  four lanes, against about 25 s with one (estimated on an earlier run). With lanes, `leaf_rows = 1000`
+  reads 31,300 rows instead of a million and beats the default.
+- **Wide differences cost a level 0 on top of a full read.** When every
+  segment differs, block mode reads the table anyway: 311.7 s against
+  271.7 s. The leaf read runs on one session per side.
+- **Traffic.** A clean check returns about 1,000 short rows per side, tens of
+  kilobytes; the full read moved 1.7 GB per side.
+
+The configs are `benchmarks/paganel/pair_*.ppl`.
+
 ## Reading the numbers
 
 - **Benchmark at scale.** Fixed startup (runtime boot, JVM JIT

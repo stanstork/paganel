@@ -37,7 +37,7 @@ use crate::{
             index::IndexDef,
             sequence::SequenceDef,
         },
-        request::FetchRowsRequest,
+        request::{FetchRowsRequest, KeyRanges},
     },
     sql_filter_expr,
 };
@@ -91,8 +91,13 @@ impl<'a> QueryGenerator<'a> {
         }
 
         // Apply key ranges if specified: (col >= lo AND col <= hi) OR ...
-        if let Some((ref column, ref ranges)) = request.key_ranges
-            && !ranges.is_empty()
+        // [OR col IS NULL]
+        if let Some(KeyRanges {
+            ref column,
+            ref ranges,
+            nulls,
+        }) = request.key_ranges
+            && (!ranges.is_empty() || nulls)
         {
             let col = || {
                 Expr::Identifier(Ident {
@@ -120,6 +125,10 @@ impl<'a> QueryGenerator<'a> {
                         BinaryOperator::And,
                     )
                 })
+                .chain(nulls.then(|| Expr::IsNull {
+                    expr: Box::new(col()),
+                    negated: false,
+                }))
                 .reduce(|acc, range| both(acc, range, BinaryOperator::Or));
 
             if let Some(ranges_expr) = ranges_expr {

@@ -323,7 +323,7 @@ for each column_name in column_order (lexicographic order):
 | `Float(f)` | `0x12` | 8-byte big-endian IEEE 754 (NaN -> `0x00` Null tag) |
 | `Date(d)` | `0x20` | 4-byte LE signed days since Unix epoch |
 | `Timestamp(ts)` | `0x21` | 8-byte LE microseconds since Unix epoch, UTC |
-| `Uuid(u)` | `0x30` | 16 bytes big-endian |
+| `Uuid(u)` | `0x10` | normalized to `String` of its lowercase hyphenated text, so a PostgreSQL `uuid` and its MySQL `CHAR(36)` copy hash alike |
 | `Binary(b)` | `0x40` | 4-byte LE length + raw bytes (valid UTF-8 normalizes to `0x10`) |
 | `Json(j)` | `0x50` | canonical JSON (sorted keys), 4-byte LE length prefix |
 | `Array(a)` | `0x60` | 4-byte LE element count + recursively encoded elements |
@@ -470,12 +470,13 @@ not RAM. Measured through the real log, 1M rows per key shape:
 | Destination primary key | Bytes per row | 10M rows | 100M rows |
 | --- | --- | --- | --- |
 | Integer (`BIGINT`) | 51 | 510 MB | 5.1 GB |
-| `UUID` | 59 | 590 MB | 5.9 GB |
+| `UUID` | 83 | 830 MB | 8.3 GB |
 | Composite `(INT, INT)` | 60 | 600 MB | 6.0 GB |
 
 A record is a 2-byte key length, an 8-byte order, the 32-byte hash, and the
-canonically encoded key, so the fixed 42 bytes dominate, and even a UUID key adds
-under 20%.
+canonically encoded key, so the fixed 42 bytes dominate. A UUID key is stored
+as its 36-character text, so it adds about 60%; its row is computed from that
+format rather than measured.
 
 Before running a large migration with `--integrity`:
 

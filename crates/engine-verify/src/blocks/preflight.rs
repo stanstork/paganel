@@ -10,6 +10,7 @@ use model::{
     pagination::cursor::Cursor,
     records::Record,
 };
+use query_builder::ast::expr::{BinaryOp, BinaryOperator, Expr, Ident};
 use std::collections::HashMap;
 
 /// Rows the pre-flight compares per side.
@@ -18,17 +19,34 @@ const PREFLIGHT_ROWS: usize = 200;
 impl Side<'_> {
     /// The first rows' normal text as the database writes it, against
     /// `normal_text` of the values the reader returns for the same rows.
+    /// Rows with a NULL first key are left out: the reader can't fetch them
+    /// by key, and the check is of the columns, not the key.
     pub(super) async fn preflight(
         &self,
         families: &[Family],
     ) -> Result<Option<String>, VerifyError> {
         let keys = &self.spec.key_columns;
+        let has_key = Expr::IsNull {
+            expr: Box::new(Expr::Identifier(Ident {
+                qualifier: Some(self.table.to_string()),
+                name: self.key().to_string(),
+            })),
+            negated: true,
+        };
+        let filter = match &self.filter_expr {
+            Some(f) => Expr::BinaryOp(Box::new(BinaryOp {
+                left: f.clone(),
+                op: BinaryOperator::And,
+                right: has_key,
+            })),
+            None => has_key,
+        };
         let select = checksum::normal_select(
             self.sql,
             self.table,
             keys,
             &self.columns,
-            self.filter_expr.as_ref(),
+            Some(&filter),
             Some(PREFLIGHT_ROWS),
         );
         let rows = self.query(&select).await?;
