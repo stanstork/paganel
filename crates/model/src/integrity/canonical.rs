@@ -130,8 +130,11 @@ pub fn serialize_value(val: &Value, buf: &mut Vec<u8>) {
         }
 
         Value::Uuid(u) => {
-            buf.push(TAG_UUID);
-            buf.extend(u.as_bytes());
+            // Normalize to TAG_STRING of the lowercase hyphenated text for
+            // cross-database compatibility. A PostgreSQL uuid migrates to MySQL
+            // as CHAR(36), read back as Value::String; both then hash alike.
+            buf.push(TAG_STRING);
+            write_bytes(u.hyphenated().to_string().as_bytes(), buf);
         }
 
         Value::Binary(b) => {
@@ -296,10 +299,6 @@ pub fn decode_key(bytes: &[u8]) -> Option<Vec<Value>> {
                 let raw = take_prefixed(bytes, &mut cursor)?;
                 Value::String(String::from_utf8(raw.to_vec()).ok()?)
             }
-            TAG_UUID => Value::Uuid(uuid::Uuid::from_bytes(take_array::<16>(
-                bytes,
-                &mut cursor,
-            )?)),
             _ => return None,
         };
         values.push(value);
@@ -658,11 +657,9 @@ mod tests {
 
     #[test]
     fn decode_key_round_trips_bindable_keys() {
-        let id = uuid::Uuid::from_u128(42);
         let keys = [
             vec![Value::Int(-7)],
             vec![Value::String("ACME-1 é".into())],
-            vec![Value::Uuid(id)],
             vec![Value::Int(3), Value::String("eu".into())],
         ];
 
@@ -671,10 +668,41 @@ mod tests {
             assert_eq!(decode_key(&bytes), Some(key));
         }
 
+        // A UUID key comes back as its text, which the drivers bind to a
+        // uuid column as well as to a CHAR(36) one.
+        let id = uuid::Uuid::from_u128(42);
+        assert_eq!(
+            decode_key(&encode(&Value::Uuid(id))),
+            Some(vec![Value::String(
+                "00000000-0000-0000-0000-00000000002a".into()
+            )])
+        );
+
         // UInt in i64 range is stored as Int, which binds the same.
         assert_eq!(
             decode_key(&encode(&Value::UInt(5))),
             Some(vec![Value::Int(5)])
+        );
+    }
+
+    /// A Postgres uuid and its MySQL CHAR(36) copy hash alike; text in any
+    /// other form differs, as its bytes do.
+    #[test]
+    fn a_uuid_encodes_as_its_lowercase_text() {
+        let id = uuid::Uuid::parse_str("6F9619FF-8B86-D011-B42D-00C04FC964FF").unwrap();
+        let text = |s: &str| encode(&Value::String(s.into()));
+
+        assert_eq!(
+            encode(&Value::Uuid(id)),
+            text("6f9619ff-8b86-d011-b42d-00c04fc964ff")
+        );
+        assert_ne!(
+            encode(&Value::Uuid(id)),
+            text("6F9619FF-8B86-D011-B42D-00C04FC964FF")
+        );
+        assert_ne!(
+            encode(&Value::Uuid(id)),
+            text("6f9619ff8b86d011b42d00c04fc964ff")
         );
     }
 

@@ -11,14 +11,13 @@ pub enum Family {
     Int,
     /// Exact decimals: digits with trailing fractional zeros removed.
     Decimal,
-    /// Strings and enum labels: the UTF-8 text itself.
+    /// Strings, enum labels and UUIDs (lowercase hyphenated): the UTF-8
+    /// text itself.
     Text,
     /// `YYYY-MM-DD`.
     Date,
     /// UTC `YYYY-MM-DD HH:MM:SS.ffffff`, always six fractional digits.
     Timestamp,
-    /// Lowercase hyphenated UUID.
-    Uuid,
     /// Lowercase hex of the bytes.
     Binary,
 }
@@ -48,8 +47,10 @@ pub fn normal_text(family: Family, value: &Value) -> Result<Option<String>, NotI
         (Family::Decimal, Value::Decimal(d)) => d.normalized().to_plain_string(),
 
         // TAG_STRING compares the exact bytes; an enum encodes as its label,
-        // valid-UTF-8 binary as a string.
+        // a uuid as its lowercase hyphenated text, valid-UTF-8 binary as a
+        // string.
         (Family::Text, Value::String(s)) => s.clone(),
+        (Family::Text, Value::Uuid(u)) => u.hyphenated().to_string(),
         (Family::Text, Value::Enum { value, .. }) => value.clone(),
         (Family::Text, Value::Binary(b)) => match std::str::from_utf8(b) {
             Ok(s) => s.to_string(),
@@ -70,8 +71,6 @@ pub fn normal_text(family: Family, value: &Value) -> Result<Option<String>, NotI
             let utc: NaiveDateTime = ts.checked_sub_signed(offset).unwrap_or(*ts);
             utc.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
         }
-
-        (Family::Uuid, Value::Uuid(u)) => u.hyphenated().to_string(),
 
         (Family::Binary, Value::Binary(b)) => hex(b),
 
@@ -211,6 +210,13 @@ mod tests {
                     value: "paid".into(),
                 });
                 out.push(Value::String("paid".into()));
+                // A uuid equals its lowercase text, and nothing else.
+                for _ in 0..20 {
+                    let u = uuid::Uuid::from_u128(u128::from(rng.below(10)) << 64 | 7);
+                    out.push(Value::Uuid(u));
+                    out.push(Value::String(u.hyphenated().to_string()));
+                    out.push(Value::String(u.hyphenated().to_string().to_uppercase()));
+                }
                 for _ in 0..60 {
                     let len = rng.below(4) as usize;
                     let s: String = (0..len)
@@ -245,12 +251,6 @@ mod tests {
                     out.push(ts(date, micros, offset));
                 }
             }
-            Family::Uuid => {
-                for _ in 0..50 {
-                    let u = uuid::Uuid::from_u128(u128::from(rng.below(30)) << 64 | 7);
-                    out.push(Value::Uuid(u));
-                }
-            }
             Family::Binary => {
                 for b in [&b""[..], b"\x00", b"\xff", b"\xff\x00", b"abc", b"\xc3\x28"] {
                     out.push(Value::Binary(b.to_vec()));
@@ -267,13 +267,12 @@ mod tests {
         out
     }
 
-    const FAMILIES: [Family; 7] = [
+    const FAMILIES: [Family; 6] = [
         Family::Int,
         Family::Decimal,
         Family::Text,
         Family::Date,
         Family::Timestamp,
-        Family::Uuid,
         Family::Binary,
     ];
 
@@ -355,6 +354,6 @@ mod tests {
     fn a_value_outside_its_family_is_refused() {
         assert!(normal_text(Family::Int, &dec("1")).is_err());
         assert!(normal_text(Family::Text, &Value::Binary(vec![0xff])).is_err());
-        assert!(normal_text(Family::Uuid, &Value::String("x".into())).is_err());
+        assert!(normal_text(Family::Date, &Value::Uuid(uuid::Uuid::nil())).is_err());
     }
 }

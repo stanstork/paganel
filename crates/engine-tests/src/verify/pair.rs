@@ -4,7 +4,7 @@ mod tests {
         harness::{Direction, runner::run_ppl},
         verify::support::drift_run,
     };
-    use model::integrity::report::{Recheck, ReportResult};
+    use model::integrity::report::{BlockReportMode, Recheck, ReportResult};
     use std::time::Duration;
     use tracing_test::traced_test;
 
@@ -213,6 +213,20 @@ mod tests {
                 ["4000000000", "0"],
                 ["4000000000", "0"],
             ),
+            // How a Postgres -> MySQL migration stores a uuid.
+            (
+                "uuid",
+                "CHAR(36)",
+                "UUID",
+                [
+                    "'6f9619ff-8b86-d011-b42d-00c04fc964ff'",
+                    "'00000000-0000-0000-0000-000000000000'",
+                ],
+                [
+                    "'6F9619FF-8B86-D011-B42D-00C04FC964FF'",
+                    "'00000000-0000-0000-0000-000000000000'",
+                ],
+            ),
         ];
 
         let (mysql, pg) = (Direction::MYSQL_TO_MYSQL, Direction::POSTGRES_TO_POSTGRES);
@@ -269,5 +283,68 @@ mod tests {
             .collect();
         assert_eq!(run.tables.len(), cases.len());
         assert!(failures.is_empty(), "{failures:#?}");
+
+        // uuid and CHAR(36) share a block-mode family: no fallback to a full read.
+        let uuid = run
+            .tables
+            .iter()
+            .find(|t| t.pipeline == model::integrity::pair::pair_pipeline("uuid"))
+            .expect("uuid");
+        assert_eq!(
+            uuid.block.as_ref().map(|b| (b.mode, b.fallback.clone())),
+            Some((BlockReportMode::Blocks, None))
+        );
+    }
+
+    /// A uuid key hashes as its text, so the re-check reads it back as text
+    /// and binds it to MySQL's CHAR(36) and to Postgres's uuid alike.
+    #[traced_test]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_uuid_key_is_rechecked_on_both_engines() {
+        use crate::harness::{Dbms, ppl::dest_connection};
+
+        let (mysql, pg) = (Direction::MYSQL_TO_MYSQL, Direction::POSTGRES_TO_POSTGRES);
+        mysql.reset().await;
+        pg.reset().await;
+
+        let rows = "('6f9619ff-8b86-d011-b42d-00c04fc964ff', 10),
+                    ('00000000-0000-0000-0000-000000000001', 20),
+                    ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 30)";
+        mysql
+            .dst_execute("CREATE TABLE t_uuid_key (id CHAR(36) PRIMARY KEY, n INT)")
+            .await;
+        mysql
+            .dst_execute(&format!("INSERT INTO t_uuid_key VALUES {rows}"))
+            .await;
+        pg.dst_execute(&format!(
+            "CREATE TABLE t_uuid_key (id UUID PRIMARY KEY, n INT);
+             INSERT INTO t_uuid_key VALUES {rows};
+             UPDATE t_uuid_key SET n = 0 WHERE id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'"
+        ))
+        .await;
+
+        let ppl = format!(
+            r#"{}{}
+            pair "uuid_key" {{
+                source {{ connection = connection.my table = "t_uuid_key" }}
+                target {{ connection = connection.pg table = "t_uuid_key" }}
+                grace  = "1s"
+                mode   = "full"
+            }}
+            "#,
+            dest_connection("my", Dbms::MySql),
+            dest_connection("pg", Dbms::Postgres)
+        );
+        let run = drift_run(&ppl, &[]).await;
+
+        let t = &run.tables[0];
+        assert_eq!(t.result, ReportResult::Mismatch, "{:?}", t.message);
+        assert_eq!((t.missing, t.changed, t.extra), (0, 1, 0));
+        assert_eq!(
+            t.divergences[0].key,
+            "id=a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+        );
+        // Read back on both sides by key, and still different.
+        assert_eq!(t.recheck, Some(Recheck::Done { settled: 0 }));
     }
 }

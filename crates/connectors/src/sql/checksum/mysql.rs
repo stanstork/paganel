@@ -56,9 +56,7 @@ impl NormalSql for MySqlNormal {
             }
             // `CONVERT(c USING utf8mb4)`, written as a cast; an enum casts to
             // its label.
-            ColumnKind::Text | ColumnKind::Enum | ColumnKind::Uuid => {
-                cast(column, "CHAR CHARACTER SET utf8mb4")
-            }
+            ColumnKind::Text | ColumnKind::Enum => cast(column, "CHAR CHARACTER SET utf8mb4"),
             ColumnKind::Date => func("DATE_FORMAT", vec![column, text("%Y-%m-%d")]),
             ColumnKind::Timestamp | ColumnKind::TimestampTz => {
                 func("DATE_FORMAT", vec![column, text("%Y-%m-%d %H:%i:%s.%f")])
