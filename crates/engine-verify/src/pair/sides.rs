@@ -1,11 +1,12 @@
 use super::SideSpecs;
 use crate::{
-    DiffInput, DiffOutcome, HashSink, HashSpec, VerifyOptions, VerifyProgress, blocks::KeyRange,
+    DiffInput, DiffOutcome, HashSink, HashSpec, VerifyOptions, VerifyProgress, blocks::LeafRanges,
     diff_keyed_sets, error::VerifyError, hash_table, profile, table::hash_ranges,
 };
 use connectors::sql::{filter::SqlFilter, metadata::table::TableMetadata};
 use engine_core::{drivers::DriverRef, plan::pair::PairSpec};
 use engine_state::{RowHashLog, RowHashScope};
+use model::core::value::Value;
 use std::time::Instant;
 use tracing::{Instrument, info_span};
 
@@ -27,7 +28,7 @@ impl Sides<'_> {
         hash_log: &RowHashLog,
         pipeline: &str,
         progress: &mut dyn VerifyProgress,
-        ranges: Option<&[KeyRange]>,
+        ranges: Option<&LeafRanges>,
     ) -> Result<DiffOutcome, VerifyError> {
         let table = self.spec.target.table.as_ref();
         let make_sink = |scope| HashSink {
@@ -54,7 +55,7 @@ impl Sides<'_> {
                 &self.specs.source,
                 &source_sink,
                 self.spec.source.filter.as_ref(),
-                ranges,
+                ranges.map(|r| r.source.as_slice()),
             )
             .instrument(info_span!("pair", side = %"source")),
             read_side(
@@ -63,7 +64,7 @@ impl Sides<'_> {
                 &self.specs.target,
                 &target_sink,
                 self.spec.target.filter.as_ref(),
-                ranges,
+                ranges.map(|r| r.target.as_slice()),
             )
             .instrument(info_span!("pair", side = %"target")),
         )
@@ -111,7 +112,7 @@ async fn read_side(
     spec: &HashSpec,
     sink: &HashSink<'_>,
     filter: Option<&SqlFilter>,
-    ranges: Option<&[KeyRange]>,
+    ranges: Option<&[(Value, Value)]>,
 ) -> Result<u64, VerifyError> {
     match ranges {
         Some(ranges) => {

@@ -1,5 +1,5 @@
 use super::{
-    NormalColumn, NormalSql, Segments,
+    ColumnKind, NormalColumn, NormalSql, Segments, bound_of,
     expr::{cast, column, framed, func, op, table},
 };
 use crate::{error::DbError, sql::filter::SqlFilter, sql_filter_expr};
@@ -38,11 +38,11 @@ pub fn within_keys(
     table_name: &str,
     key: &str,
     filter: Option<&Expr>,
-    lo: Option<i64>,
-    hi: Option<i64>,
+    lo: Option<Value>,
+    hi: Option<Value>,
 ) -> Option<Expr> {
     let k = || column(Some(table_name), key);
-    let bound = |op_: BinaryOperator, v: i64| op(k(), op_, Expr::Value(Value::Int(v)));
+    let bound = |op_: BinaryOperator, v: Value| op(k(), op_, Expr::Value(v));
     [
         filter.cloned(),
         lo.map(|v| bound(BinaryOperator::GtEq, v)),
@@ -110,14 +110,14 @@ pub fn normal_select(
 pub fn fingerprint_query(
     sql: &dyn NormalSql,
     table_name: &str,
-    key: &str,
+    key: &NormalColumn,
     columns: &[NormalColumn],
     segments: &Segments,
     filter: Option<&Expr>,
 ) -> Select {
     let inner = match segments {
         Segments::Grid { lo, width } => {
-            let k = || column(Some(table_name), key);
+            let k = || sql.key_number(key.kind, column(Some(table_name), &key.name));
             let lo = || Expr::Value(Value::Int(*lo));
             let seg = Expr::Case {
                 when_branches: vec![(
@@ -137,12 +137,15 @@ pub fn fingerprint_query(
                 .from(table(table_name), Some(table_name))
         }
         Segments::Ranges(ranges) => {
-            let bound = |i: i64| cast(Expr::Value(Value::Int(i)), sql.int_key_type());
+            // The segment number as an integer, the bounds as key values, so
+            // the join compares the key itself and can use its index.
+            let seg = |i: i64| cast(Expr::Value(Value::Int(i)), sql.key_type(ColumnKind::Int));
+            let bound = |n: i64| cast(Expr::Value(bound_of(key.kind, n)), sql.key_type(key.kind));
             let rows = ranges
                 .iter()
-                .map(|&(seg, lo, hi)| vec![bound(seg), bound(lo), bound(hi)])
+                .map(|&(s, lo, hi)| vec![seg(s), bound(lo), bound(hi)])
                 .collect();
-            let k = || column(Some(table_name), key);
+            let k = || column(Some(table_name), &key.name);
             let on = op(
                 op(k(), BinaryOperator::GtEq, column(Some("r"), "lo")),
                 BinaryOperator::And,
@@ -199,13 +202,20 @@ pub fn fingerprint_query(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::checksum::{ColumnKind, MySqlNormal, PostgresNormal};
+    use crate::sql::checksum::{MySqlNormal, PostgresNormal};
     use query_builder::renderer::{Render, Renderer};
 
     fn render(select: &Select, sql: &dyn NormalSql) -> String {
         let mut r = Renderer::new(sql.dialect());
         select.render(&mut r);
         r.finish().0
+    }
+
+    fn id() -> NormalColumn {
+        NormalColumn {
+            name: "id".into(),
+            kind: ColumnKind::Int,
+        }
     }
 
     fn columns() -> Vec<NormalColumn> {
@@ -223,11 +233,17 @@ mod tests {
 
     #[test]
     fn a_lane_bounds_its_keys() {
-        let lane = within_keys("orders", "id", None, Some(5_001), Some(10_000));
+        let lane = within_keys(
+            "orders",
+            "id",
+            None,
+            Some(Value::Int(5_001)),
+            Some(Value::Int(10_000)),
+        );
         let select = fingerprint_query(
             &MySqlNormal,
             "orders",
-            "id",
+            &id(),
             &columns(),
             &Segments::Grid {
                 lo: 1,
@@ -251,7 +267,7 @@ mod tests {
             BinaryOperator::Eq,
             column(Some("orders"), "wanted"),
         );
-        let lane = within_keys("orders", "id", Some(&filter), None, Some(9));
+        let lane = within_keys("orders", "id", Some(&filter), None, Some(Value::Int(9)));
         let sql = render(
             &key_range_query("orders", "id", lane.as_ref()),
             &PostgresNormal,
@@ -269,7 +285,7 @@ mod tests {
         let q = fingerprint_query(
             &MySqlNormal,
             "orders",
-            "id",
+            &id(),
             &columns(),
             &Segments::Grid { lo: 1, width: 10 },
             None,
@@ -289,12 +305,56 @@ mod tests {
         );
     }
 
+    /// A timestamp key segments as microseconds at level 0, and narrows on
+    /// bounds of its own type, so the join can use its index.
+    #[test]
+    fn a_timestamp_key_segments_as_microseconds() {
+        let key = |kind| NormalColumn {
+            name: "created_at".into(),
+            kind,
+        };
+        let grid = Segments::Grid {
+            lo: 0,
+            width: 1_000,
+        };
+
+        let q = |sql: &dyn NormalSql, kind, segments: &Segments| {
+            fingerprint_query(sql, "orders", &key(kind), &columns(), segments, None)
+        };
+        let mysql = render(&q(&MySqlNormal, ColumnKind::Timestamp, &grid), &MySqlNormal);
+        assert!(
+            mysql.contains(
+                "TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', `orders`.`created_at`)"
+            ),
+            "{mysql}"
+        );
+        let pg = render(
+            &q(&PostgresNormal, ColumnKind::TimestampTz, &grid),
+            &PostgresNormal,
+        );
+        assert!(
+            pg.contains(r#"date_part('epoch', CAST("orders"."created_at" AS time))"#),
+            "{pg}"
+        );
+
+        let ranges = Segments::Ranges(vec![(0, 0, 999)]);
+        let mut r = Renderer::new(PostgresNormal.dialect());
+        q(&PostgresNormal, ColumnKind::TimestampTz, &ranges).render(&mut r);
+        let (sql, params) = r.finish();
+        assert!(
+            sql.contains("(CAST($1 AS BIGINT), CAST($2 AS timestamptz), CAST($3 AS timestamptz))"),
+            "{sql}"
+        );
+        assert_eq!(params[1], bound_of(ColumnKind::TimestampTz, 0));
+        assert_eq!(params[2], bound_of(ColumnKind::TimestampTz, 999));
+    }
+
     #[test]
     fn ranges_query_on_postgres() {
         let q = fingerprint_query(
             &PostgresNormal,
             "orders",
-            "id",
+            &id(),
             &columns(),
             &Segments::Ranges(vec![(3, 30, 39)]),
             None,
@@ -332,8 +392,12 @@ mod tests {
         fn fold(&self, hex16: Expr) -> Expr {
             MySqlNormal.fold(hex16)
         }
-        fn int_key_type(&self) -> &'static str {
-            MySqlNormal.int_key_type()
+        fn key_type(&self, kind: ColumnKind) -> &'static str {
+            MySqlNormal.key_type(kind)
+        }
+
+        fn key_number(&self, kind: ColumnKind, column: Expr) -> Expr {
+            MySqlNormal.key_number(kind, column)
         }
         fn byte_length(&self, text: Expr) -> Expr {
             func("length", vec![text])
@@ -351,7 +415,7 @@ mod tests {
         let q = fingerprint_query(
             &OtherEngine,
             "orders",
-            "id",
+            &id(),
             &columns(),
             &Segments::Grid { lo: 1, width: 10 },
             None,

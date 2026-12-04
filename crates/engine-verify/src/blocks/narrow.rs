@@ -1,12 +1,15 @@
 use super::{
-    BlockStats, KeyRange, MAX_RANGES_PER_QUERY, Narrowed,
+    BlockStats, KeyRange, LeafRanges, MAX_RANGES_PER_QUERY, Narrowed,
     lanes::Lanes,
     plan::{column_plan, normal_sql},
     segments::{Grid, Segment, differing, merge, split},
     side::{DEFAULT_QUERY_WAIT, Probe, TIMEOUT_MARGIN},
 };
 use crate::{error::VerifyError, pair::SideSpecs, profile::BlockProfile};
-use connectors::sql::metadata::table::TableMetadata;
+use connectors::sql::{
+    checksum::{ColumnKind, bound_of},
+    metadata::table::TableMetadata,
+};
 use engine_core::{drivers::DriverRef, plan::pair::PairSpec};
 use std::{
     collections::BTreeSet,
@@ -92,6 +95,7 @@ pub(super) async fn narrow(
         (Probe::Range(l1, h1), Probe::Range(l2, h2)) => (l1.min(l2), h1.max(h2)),
     };
 
+    let keys = [source.first().key.kind, target.first().key.kind];
     let grid = Grid::new(lo, hi);
     let queries = source.level0_queries(&grid) + target.level0_queries(&grid);
 
@@ -151,6 +155,7 @@ pub(super) async fn narrow(
         return Ok(finish(
             current.into_iter().map(|s| s.range).collect(),
             stats,
+            keys,
         ));
     }
 
@@ -173,7 +178,7 @@ pub(super) async fn narrow(
         profile.rounds += lap(&mut mark);
     }
 
-    Ok(finish(leaves, stats))
+    Ok(finish(leaves, stats, keys))
 }
 
 /// Fingerprint `segments` again on both sides; keep those that still differ.
@@ -246,13 +251,27 @@ async fn watched<T>(
     }
 }
 
-fn finish(ranges: Vec<KeyRange>, mut stats: BlockStats) -> Narrowed {
+fn finish(ranges: Vec<KeyRange>, mut stats: BlockStats, keys: [ColumnKind; 2]) -> Narrowed {
     let ranges = merge(ranges);
     stats.leaf_ranges = ranges.len() as u64;
+
     if ranges.is_empty() {
-        Narrowed::Match(stats)
-    } else {
-        Narrowed::Leaves { ranges, stats }
+        return Narrowed::Match(stats);
+    }
+
+    let bounds = |kind| {
+        ranges
+            .iter()
+            .map(|&(lo, hi)| (bound_of(kind, lo), bound_of(kind, hi)))
+            .collect()
+    };
+
+    Narrowed::Leaves {
+        ranges: LeafRanges {
+            source: bounds(keys[0]),
+            target: bounds(keys[1]),
+        },
+        stats,
     }
 }
 

@@ -87,7 +87,52 @@ impl NormalSql for PostgresNormal {
         )
     }
 
-    fn int_key_type(&self) -> &'static str {
-        "BIGINT"
+    fn key_type(&self, kind: ColumnKind) -> &'static str {
+        match kind {
+            ColumnKind::Timestamp => "timestamp",
+            ColumnKind::TimestampTz => "timestamptz",
+            ColumnKind::Date => "date",
+            _ => "BIGINT",
+        }
+    }
+
+    fn key_number(&self, kind: ColumnKind, column: Expr) -> Expr {
+        let bin = |left, op, right| Expr::BinaryOp(Box::new(BinaryOp { left, op, right }));
+        let days = |c: Expr| {
+            bin(
+                cast(c, "date"),
+                BinaryOperator::Minus,
+                cast(text("1970-01-01"), "date"),
+            )
+        };
+        match kind {
+            ColumnKind::Timestamp | ColumnKind::TimestampTz => {
+                let day_micros = cast(
+                    func(
+                        "round",
+                        vec![bin(
+                            func(
+                                "date_part",
+                                vec![text("epoch"), cast(column.clone(), "time")],
+                            ),
+                            BinaryOperator::Multiply,
+                            Expr::Literal("1000000".into()),
+                        )],
+                    ),
+                    "bigint",
+                );
+                bin(
+                    bin(
+                        cast(days(column), "bigint"),
+                        BinaryOperator::Multiply,
+                        Expr::Literal("86400000000".into()),
+                    ),
+                    BinaryOperator::Plus,
+                    day_micros,
+                )
+            }
+            ColumnKind::Date => days(column),
+            _ => column,
+        }
     }
 }

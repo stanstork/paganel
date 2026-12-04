@@ -291,14 +291,11 @@ pub(crate) async fn hash_ranges(
     sink: &HashSink<'_>,
     filter: Option<&SqlFilter>,
     column: &str,
-    ranges: &[(i64, i64)],
+    ranges: &[(Value, Value)],
 ) -> Result<u64, VerifyError> {
     let mut rows = 0;
     for chunk in ranges.chunks(MAX_RANGES_PER_QUERY) {
-        let bounds = chunk
-            .iter()
-            .map(|&(lo, hi)| (Value::Int(lo), Value::Int(hi)))
-            .collect();
+        let bounds = chunk.to_vec();
         let reader = table_reader(driver, meta, spec)?
             .with_filter(filter.cloned())
             .with_ranges(column.to_string(), bounds);
