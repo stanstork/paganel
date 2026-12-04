@@ -1,5 +1,5 @@
 use super::{
-    BlockStats, KeyRange, Narrowed,
+    BlockStats, KeyRange, MAX_RANGES_PER_QUERY, Narrowed,
     lanes::Lanes,
     plan::{column_plan, normal_sql},
     segments::{Grid, Segment, differing, merge, split},
@@ -8,8 +8,16 @@ use super::{
 use crate::{error::VerifyError, pair::SideSpecs, profile::BlockProfile};
 use connectors::sql::metadata::table::TableMetadata;
 use engine_core::{drivers::DriverRef, plan::pair::PairSpec};
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    time::{Duration, Instant},
+};
 use tracing::info;
+
+/// How often a running phase logs its progress. Its queries return nothing
+/// until they finish, so without this a long level 0 is silent.
+const HEARTBEAT: Duration = Duration::from_secs(5);
 
 pub(super) async fn narrow(
     spec: &PairSpec,
@@ -85,7 +93,19 @@ pub(super) async fn narrow(
     };
 
     let grid = Grid::new(lo, hi);
-    let (a, b) = tokio::try_join!(source.level0(&grid), target.level0(&grid))?;
+    let queries = source.level0_queries(&grid) + target.level0_queries(&grid);
+
+    info!(
+        pair = %spec.name,
+        segments = grid.count,
+        queries,
+        "level 0: fingerprinting both tables",
+    );
+
+    let (a, b) = watched(&spec.name, "level 0", &source, &target, queries, async {
+        tokio::try_join!(source.level0(&grid), target.level0(&grid))
+    })
+    .await?;
     profile.level0 = lap(&mut mark);
 
     let mut stats = BlockStats {
@@ -98,13 +118,28 @@ pub(super) async fn narrow(
     };
     let mut current = differing(&a, &b, |seg| grid.range(seg))?;
 
+    info!(
+        pair = %spec.name,
+        differing = current.len(),
+        elapsed_s = profile.level0.as_secs(),
+        "level 0: done",
+    );
+
     // Segment grace: drop segments whose writes were still in flight.
     if !current.is_empty() && !spec.grace.is_zero() {
         info!(pair = %spec.name, segments = current.len(), grace = ?spec.grace, "re-checking differing segments after grace");
         tokio::time::sleep(spec.grace).await;
         mark = Instant::now();
         let ranges: Vec<KeyRange> = current.iter().map(|s| s.range).collect();
-        current = recompare(&source, &target, &ranges, &mut stats).await?;
+        current = recompare(
+            &spec.name,
+            "grace re-check",
+            &source,
+            &target,
+            &ranges,
+            &mut stats,
+        )
+        .await?;
         profile.rounds += lap(&mut mark);
     }
 
@@ -133,7 +168,8 @@ pub(super) async fn narrow(
             break;
         }
         mark = Instant::now();
-        current = recompare(&source, &target, &children, &mut stats).await?;
+        let round = format!("round {}", stats.rounds + 1);
+        current = recompare(&spec.name, &round, &source, &target, &children, &mut stats).await?;
         profile.rounds += lap(&mut mark);
     }
 
@@ -142,19 +178,72 @@ pub(super) async fn narrow(
 
 /// Fingerprint `segments` again on both sides; keep those that still differ.
 async fn recompare(
+    pair: &str,
+    phase: &str,
     source: &Lanes<'_>,
     target: &Lanes<'_>,
     ranges: &[KeyRange],
     stats: &mut BlockStats,
 ) -> Result<Vec<Segment>, VerifyError> {
-    let (a, b) = tokio::try_join!(source.ranges(ranges), target.ranges(ranges))?;
+    let queries = 2 * ranges.len().div_ceil(MAX_RANGES_PER_QUERY);
+
+    info!(
+        pair = %pair,
+        ranges = ranges.len(),
+        queries,
+        "{phase}: fingerprinting ranges"
+    );
+
+    let started = Instant::now();
+    let (a, b) = watched(pair, phase, source, target, queries, async {
+        tokio::try_join!(source.ranges(ranges), target.ranges(ranges))
+    })
+    .await?;
     stats.rounds += 1;
     stats.segments += ranges.len() as u64;
-    differing(&a, &b, |id| {
+    let found = differing(&a, &b, |id| {
         usize::try_from(id)
             .ok()
             .and_then(|i| ranges.get(i).copied())
-    })
+    })?;
+
+    info!(
+        pair = %pair,
+        differing = found.len(),
+        elapsed_s = started.elapsed().as_secs(),
+        "{phase}: done",
+    );
+
+    Ok(found)
+}
+
+/// Run `work`, logging every [`HEARTBEAT`] how many of its `queries` (both
+/// sides together) have finished.
+async fn watched<T>(
+    pair: &str,
+    phase: &str,
+    source: &Lanes<'_>,
+    target: &Lanes<'_>,
+    queries: usize,
+    work: impl Future<Output = Result<T, VerifyError>>,
+) -> Result<T, VerifyError> {
+    let before = source.done() + target.done();
+    let started = Instant::now();
+    let mut work = std::pin::pin!(work);
+    let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = beat.tick() => info!(
+                pair = %pair,
+                queries_done = source.done() + target.done() - before,
+                queries,
+                elapsed_s = started.elapsed().as_secs(),
+                "{phase}: fingerprinting",
+            ),
+        }
+    }
 }
 
 fn finish(ranges: Vec<KeyRange>, mut stats: BlockStats) -> Narrowed {
