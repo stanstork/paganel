@@ -119,11 +119,12 @@ impl<'a> Side<'a> {
     }
 
     /// Count and fingerprint per segment, in one query, over this side's
-    /// rows with keys within `keys`.
+    /// rows with keys within `keys`, and with `nulls`, those with a NULL key.
     pub(super) async fn fingerprint(
         &self,
         segments: &Segments,
         (lo, hi): KeyBounds,
+        nulls: bool,
     ) -> Result<Vec<SegmentHash>, VerifyError> {
         let bound = |n| checksum::bound_of(self.key.kind, n);
         let filter = checksum::within_keys(
@@ -132,6 +133,7 @@ impl<'a> Side<'a> {
             self.filter_expr.as_ref(),
             lo.map(bound),
             hi.map(bound),
+            nulls,
         );
         let select = checksum::fingerprint_query(
             self.sql,

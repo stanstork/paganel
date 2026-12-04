@@ -20,6 +20,8 @@ Slack or any webhook.
 - [Imports: pag state](#imports-pag-state)
 - [Pairs](#pairs)
   - [How a pair is compared](#how-a-pair-is-compared)
+  - [Block mode](#block-mode)
+  - [Full read](#full-read)
   - [Grace: rows still being copied](#grace-rows-still-being-copied)
 - [Hooks](#hooks)
   - [Events and targets](#events-and-targets)
@@ -107,7 +109,8 @@ Global flags (`-e, --env-file`, `-v`, `-q`, `--no-color`, `--log-level`,
 ```
 drift-20261106T133632.090Z (2026-11-06 13:36:32 UTC)
 ✓ orders/orders - match (127,491 rows, 2,841ms)
-✗ pair customers (customers_raw) - MISMATCH, new since the last run (1 missing, 1 changed, 0 extra, 2 settled after grace)
+✓ pair orders (orders) - match (10,000,000 rows, 52,183ms; blocks: 1,000 segments, 0 rounds, 0 rows read)
+✗ pair customers (customers_raw) - MISMATCH, new since the last run (1 missing, 1 changed, 0 extra, 2 settled after grace; blocks: 1,032 segments, 1 round, 626 rows read)
   customer_id=7 - missing
   customer_id=42 - changed
 ? import legacy_events (legacy_events) - table 'legacy_events' not found
@@ -123,6 +126,9 @@ drift-20261106T133632.090Z (2026-11-06 13:36:32 UTC)
 - A mismatch lists the first diverging rows by key; the counts are always
   complete. **New since the last run** marks a mismatch the previous run of the
   same config did not have.
+- A pair ends with how it was compared: `blocks: …` in [block mode](#block-mode)
+  (segments compared, narrowing rounds, rows read on the busier side), or
+  `full read: <reason>` when it fell back to reading both tables.
 - Hook results follow the tables (see [Hooks](#hooks)).
 
 `--json` prints the run as one document:
@@ -142,8 +148,16 @@ drift-20261106T133632.090Z (2026-11-06 13:36:32 UTC)
 Each entry in `tables` is the same `TableReport` that `verify --json` prints.
 Pairs are reported under `@pair/<name>` and imports under `@import/<name>`.
 Pairs add a `recheck` field (`{"status": "done", "settled": 2}` or
-`{"status": "skipped", "reason": "..."}`). `notifications` is left out when no
-hook was sent.
+`{"status": "skipped", "reason": "..."}`), and a `block` field unless the pair
+is set to `mode = "full"`:
+
+```json
+"block": { "mode": "blocks", "rounds": 1, "segments": 1032, "rows_read": [626, 626] }
+"block": { "mode": "full", "fallback": "column ratio (double) against ratio (double precision) is not supported in block mode; ignore it on both sides to use blocks", "rounds": 0, "segments": 0, "rows_read": [40000, 40000] }
+```
+
+`rows_read` is per side, source first. `notifications` is left out when no hook
+was sent.
 
 ### Exit codes
 
@@ -230,7 +244,107 @@ The block's syntax is in the [PPL reference](ppl-reference.md#pair).
 
 ### How a pair is compared
 
-Each run reads both tables in full, through each side's own `where`:
+A pair is compared in one of two ways, set by its `mode`:
+
+- **Block mode** (`mode = "auto"`, the default): each database fingerprints its
+  own rows by key range, and only the ranges that differ are read. A pair that
+  matches returns about 1,000 short rows per side, tens of kilobytes, whatever
+  the table's size.
+- **Full read** (`mode = "full"`): both tables are read and hashed in full.
+
+In `auto`, a pair that can't use block mode is read in full, and the report
+says why. `mode = "blocks"` makes that an error instead.
+
+Both ways find the same rows and report them the same way; block mode reads
+fewer of them.
+
+### Block mode
+
+1. **Pre-flight.** On each side, the first 200 rows are turned into text twice:
+   once in SQL, as the fingerprints will, and once from what the reader
+   returns. If any column disagrees, the fingerprints can't be trusted, and the
+   pair is read in full.
+2. **Key range.** The smallest and largest first-key values on both sides set
+   a grid of about 1,000 segments.
+3. **Level 0.** Each database counts its rows per segment and folds an MD5 of
+   each row into two 64-bit sums. A segment whose count and sums match on both
+   sides holds the same rows and is done.
+4. **Narrowing.** A differing segment with more than `leaf_rows` rows (default
+   10,000) is split into 32 ranges, which are fingerprinted again. This repeats
+   until every differing range is at most `leaf_rows` rows.
+5. **Leaf read.** The ranges left are read and hashed as in a full read, then
+   merge-joined by key.
+
+When the differing segments hold more than half the rows, they are read
+straight away, because narrowing would only add queries.
+
+**Columns.** Every compared column must be of a type both sides write the same
+way as text:
+
+| Kind | MySQL | PostgreSQL |
+| --- | --- | --- |
+| Integer | `TINYINT` to `BIGINT`, `YEAR`, `TINYINT(1)` | `smallint`, `integer`, `bigint`, `boolean` |
+| Decimal | `DECIMAL` | `numeric` |
+| Text | `CHAR`, `VARCHAR`, the `TEXT` types, `ENUM` | `text`, `varchar`, `char`, enum types, `uuid` |
+| Date | `DATE` | `date` |
+| Timestamp | `DATETIME`, `TIMESTAMP` | `timestamp`, `timestamptz` |
+| Binary | `BINARY`, `VARBINARY`, the `BLOB` types | `bytea` |
+
+Other types, floats and `JSON` among them, aren't compared in block mode. To
+keep block mode, `ignore` such a column on both sides; otherwise the pair is
+read in full.
+
+**Key.** Block mode segments on the first column of the pair's key: the
+target's primary key, else the source's, or the columns named in the pair's
+[`key`](ppl-reference.md#pair). That column must be an integer, a date or a
+timestamp, with values from year 1 to 9999. Timestamps segment on microseconds
+since 1970 in UTC, so `DATETIME`, `TIMESTAMP`, `timestamp` and `timestamptz`
+pair with each other.
+
+When the primary key doesn't qualify, `key` can name one that does. On a table
+keyed by a text `code`, `key = ["created_at", "code"]` segments on
+`created_at`. The key must still identify one row per side, and the first
+column should be indexed on both: the narrowing queries and the leaf read look
+up ranges of it.
+
+Rows whose first key is NULL fall in no range. Level 0 counts them as a
+segment of their own, and the leaf read reads all of them when that segment
+differs. The [re-check](#grace-rows-still-being-copied) can't re-read them by
+key.
+
+**Servers.** MySQL 8.0.19 or later and PostgreSQL 13 or later.
+
+**Settings.** On the [`pair` block](ppl-reference.md#pair):
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `mode` | `"auto"` | `"auto"`, `"blocks"` or `"full"`, as above. |
+| `leaf_rows` | `10000` | A differing range with at most this many rows is read rather than split. Lower means more narrowing queries and fewer rows read. |
+| `lanes` | `1` | Sessions per side that fingerprint in parallel, at most 16. Level 0 is split into runs of segments, and each round's queries are shared out. |
+| `timeout` | `"10m"` | Limit on each block-mode query, set on the server (`max_execution_time` on MySQL, `statement_timeout` on PostgreSQL). `"0s"` for none. |
+
+**Sessions.** Block mode opens its own sessions, `lanes` per side, in UTC and
+UTF-8. The leaf read uses each side's first one.
+
+**Cost.** Level 0 is a full scan in each database, and on large tables most of
+the run. It costs one core per lane on each server while it runs. On a 10M-row
+MySQL table it took about 150 s with one lane and 52 s with four
+([benchmarks.md](benchmarks.md#pairs)).
+
+**Why a pair fell back.** The reason is in the report, `full read: <reason>`:
+
+| Reason starts with | What to do |
+| --- | --- |
+| `column X (type) against Y (type) is not supported in block mode` | `ignore` the column on both sides, or accept a full read. |
+| `the first key column X is not an integer, a date or a timestamp` | Nothing; such keys are read in full. |
+| `<side> key X reaches <value>` | A key outside what block mode segments: an integer beyond the signed 64-bit range, or a date before year 1 or after 9999. |
+| `pre-flight: <side> column X: …` | SQL and the reader write a value differently. That's a bug in Paganel; report it with the value. |
+| `block mode failed: <error>` | A block query failed: a timeout, a server too old, a dropped connection. |
+
+### Full read
+
+With `mode = "full"`, or when block mode isn't used, each run reads both
+tables in full, through each side's own `where`:
 
 1. Columns are lined up by name (case-insensitive) or through `map`, after each
    side's `ignore`. A column left over on one side fails the pair with the names
@@ -263,6 +377,12 @@ the source a moment before the read is not in the target yet, and would read as
    out of the counts. One that still differs is reported, with its kind as of
    the re-read.
 
+In block mode, the wait comes earlier too. Segments that differ at level 0
+are fingerprinted again after `grace`, before narrowing, and those that now
+match are dropped. Keys still different after the leaf read then get the
+re-check above, after a second wait. So a pair with lag can wait up to twice
+`grace`.
+
 The report says what happened: `2 settled after grace`, or
 `not re-checked: <reason>`:
 
@@ -270,7 +390,7 @@ The report says what happened: `2 settled after grace`, or
 | --- | --- |
 | `grace is 0` | `grace = "0s"`. Use it when nothing writes to either table. |
 | `N keys differ; over 1000 is not lag` | More than 1,000 keys differ. Replication lag doesn't look like that, and re-reading them would only slow the run. |
-| `only integer, text and UUID keys can be re-read` | A key column of another type (date, decimal, ...). |
+| `only integer, text and UUID keys can be re-read` | A key column of another type (date, timestamp, decimal, ...). |
 
 Set `grace` a little above the copy's normal lag. For a sync that runs every
 15 minutes no sensible grace will settle it; run drift between syncs instead.
@@ -493,8 +613,9 @@ Everything lives in the state directory (`~/.paganel/state/`):
 | Drift history | `drift_runs` table in `state.db` | Newest 100 runs per config |
 | Scratch during a run | `rowhash/verify/` (receipts, imports, pair targets) and `rowhash/source/` (pair sources) | About 51 bytes per row being checked; deleted when the table is done |
 
-A pair on a 10M-row table needs roughly 1 GB of free disk while it runs (both
-sides).
+A full read of a pair on a 10M-row table needs roughly 1 GB of free disk while
+it runs (both sides). In block mode only the rows of the leaf read use disk:
+none for a pair that matches.
 
 ---
 
@@ -502,9 +623,10 @@ sides).
 
 **Drift**
 
-- **Every run is a full read.** Each target is re-read in full every time;
-  there is no incremental mode, checksum by key range, or CDC. Check how long a
-  run takes on your largest table before choosing `--interval`.
+- **Receipts and imports are read in full.** Each is re-read in full every
+  run; there is no incremental mode or CDC. Pairs use [block
+  mode](#block-mode), which still scans each table inside its database. Check
+  how long a run takes on your largest table before choosing `--interval`.
 - **Receipts and imports flag any change.** They are frozen baselines, so every
   write after them counts. For a table that is written to, use a pair, or
   re-import to move the baseline.
@@ -539,6 +661,12 @@ sides).
 - **Re-check limits.** At most 1,000 differing keys, integer, text and UUID keys
   only. A composite key is re-read by its first column, so more rows than needed
   are read back.
+- **Block mode limits.** The column types and first keys in [Block
+  mode](#block-mode) only; text and UUID first keys are read in full. Level 0
+  scans the whole table on each server, so a check is never cheaper than one
+  scan per side.
+- **Lanes cost server cores.** `lanes = 4` keeps four cores busy on each
+  database during level 0.
 - **A changed row during the wait is missed.** The re-check only re-reads keys
   that differed in the first read.
 

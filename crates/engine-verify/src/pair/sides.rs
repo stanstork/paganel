@@ -3,7 +3,7 @@ use crate::{
     DiffInput, DiffOutcome, HashSink, HashSpec, VerifyOptions, VerifyProgress, blocks::LeafRanges,
     diff_keyed_sets, error::VerifyError, hash_table, profile, table::hash_ranges,
 };
-use connectors::sql::{filter::SqlFilter, metadata::table::TableMetadata};
+use connectors::sql::{filter::SqlFilter, metadata::table::TableMetadata, request::KeyRanges};
 use engine_core::{drivers::DriverRef, plan::pair::PairSpec};
 use engine_state::{RowHashLog, RowHashScope};
 use model::core::value::Value;
@@ -55,7 +55,7 @@ impl Sides<'_> {
                 &self.specs.source,
                 &source_sink,
                 self.spec.source.filter.as_ref(),
-                ranges.map(|r| r.source.as_slice()),
+                ranges.map(|r| (r.source.as_slice(), r.nulls)),
             )
             .instrument(info_span!("pair", side = %"source")),
             read_side(
@@ -64,7 +64,7 @@ impl Sides<'_> {
                 &self.specs.target,
                 &target_sink,
                 self.spec.target.filter.as_ref(),
-                ranges.map(|r| r.target.as_slice()),
+                ranges.map(|r| (r.target.as_slice(), r.nulls)),
             )
             .instrument(info_span!("pair", side = %"target")),
         )
@@ -112,20 +112,16 @@ async fn read_side(
     spec: &HashSpec,
     sink: &HashSink<'_>,
     filter: Option<&SqlFilter>,
-    ranges: Option<&[(Value, Value)]>,
+    ranges: Option<(&[(Value, Value)], bool)>,
 ) -> Result<u64, VerifyError> {
     match ranges {
-        Some(ranges) => {
-            hash_ranges(
-                driver,
-                meta,
-                spec,
-                sink,
-                filter,
-                &spec.key_columns[0],
-                ranges,
-            )
-            .await
+        Some((ranges, nulls)) => {
+            let keys = KeyRanges {
+                column: spec.key_columns[0].clone(),
+                ranges: ranges.to_vec(),
+                nulls,
+            };
+            hash_ranges(driver, meta, spec, sink, filter, &keys).await
         }
         None => hash_table(driver, meta.clone(), spec, sink, filter, None).await,
     }

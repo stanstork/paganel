@@ -55,6 +55,13 @@ pair "actor_live" {
     // Rows still being copied when drift reads them get this long to catch up
     // before they are reported. Use "0s" when nothing writes to either side.
     grace = "30s"
+
+    // Block mode (the default, "auto") fingerprints key ranges in each
+    // database and reads only those that differ. "full" reads both tables.
+    // lanes = 4 fingerprints with four sessions per side: faster, at the cost
+    // of four busy cores on each database while it runs.
+    mode  = "auto"
+    lanes = 1
 }
 
 // A Slack message when the pair differs or can't be checked. An unset

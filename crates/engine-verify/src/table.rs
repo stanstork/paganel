@@ -6,7 +6,7 @@ use crate::{
     reader::TableReader,
 };
 use connectors::{
-    sql::{filter::SqlFilter, metadata::table::TableMetadata},
+    sql::{filter::SqlFilter, metadata::table::TableMetadata, request::KeyRanges},
     traits::{introspector::SchemaIntrospector, reader::DataReader},
 };
 use engine_core::{dispatch_driver, drivers::DriverRef};
@@ -290,15 +290,23 @@ pub(crate) async fn hash_ranges(
     spec: &HashSpec,
     sink: &HashSink<'_>,
     filter: Option<&SqlFilter>,
-    column: &str,
-    ranges: &[(Value, Value)],
+    keys: &KeyRanges,
 ) -> Result<u64, VerifyError> {
+    let mut chunks: Vec<&[(Value, Value)]> = keys.ranges.chunks(MAX_RANGES_PER_QUERY).collect();
+    // Rows with a NULL key ride on the first query, or have one of their own.
+    if chunks.is_empty() && keys.nulls {
+        chunks.push(&[]);
+    }
+
     let mut rows = 0;
-    for chunk in ranges.chunks(MAX_RANGES_PER_QUERY) {
-        let bounds = chunk.to_vec();
+    for (i, chunk) in chunks.into_iter().enumerate() {
         let reader = table_reader(driver, meta, spec)?
             .with_filter(filter.cloned())
-            .with_ranges(column.to_string(), bounds);
+            .with_ranges(KeyRanges {
+                column: keys.column.clone(),
+                ranges: chunk.to_vec(),
+                nulls: keys.nulls && i == 0,
+            });
 
         rows += scan(&reader, meta, spec, None, |entries| {
             sink.log

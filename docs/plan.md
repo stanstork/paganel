@@ -166,6 +166,9 @@ HOOKS (POSTED AFTER EACH PAG DRIFT RUN)
 ```
 
 - Each side's `where` is shown as it will be queried, cut at 60 characters.
+- A pair's `mode` is shown after its tables when it isn't the default `auto`
+  (`· blocks only`, `· full read`), and so are its `lanes` when more than one
+  (`· 4 lanes`).
 - A hook shows where it posts by host only, never the URL or the secret. A
   setting that is not available (an `env(...)` not set) is shown in its place, in
   yellow: the config still loads, but that hook will fail when drift sends it.
@@ -247,7 +250,8 @@ the report is unchanged.
       "target": { "connection": "dw", "table": "orders_raw", "ignore": ["_fivetran_synced"] },
       "map": { "customer_id": "cust_id" },
       "key": ["id"],
-      "grace_secs": 30
+      "grace_secs": 30,
+      "block": { "mode": "auto", "leaf_rows": 10000, "timeout_secs": 600, "lanes": 1 }
     }
   ],
   "hooks": [
@@ -263,7 +267,8 @@ the report is unchanged.
 }
 ```
 
-`map`, `key`, `where` and `ignore` are left out when not set. A hook carries
+`map`, `key`, `where` and `ignore` are left out when not set, and `timeout_secs`
+when the timeout is `"0s"`. A hook carries
 `host` (where it posts) and, when a URL or secret is not available, `unset`
 saying why; never the URL or the secret. For a
 config with only pairs and hooks, the report is just these two arrays.

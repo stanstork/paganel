@@ -3,6 +3,13 @@ use model::{core::value::Value, pagination::cursor::Cursor};
 use query_builder::offsets::{DefaultOffset, OffsetStrategy};
 use std::sync::Arc;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyRanges {
+    pub column: String,
+    pub ranges: Vec<(Value, Value)>,
+    pub nulls: bool,
+}
+
 #[derive(Clone)]
 pub struct FetchRowsRequest {
     pub table: String,
@@ -17,8 +24,8 @@ pub struct FetchRowsRequest {
     pub in_clause: Option<(String, Vec<Value>)>,
     /// Whether to order results randomly (ORDER BY RANDOM()/RAND())
     pub order_random: bool,
-    /// Optional key ranges: column name and closed `[lo, hi]` bounds
-    pub key_ranges: Option<(String, Vec<(Value, Value)>)>,
+    /// Optional key ranges
+    pub key_ranges: Option<KeyRanges>,
 }
 
 pub struct FetchRowsRequestBuilder {
@@ -32,7 +39,7 @@ pub struct FetchRowsRequestBuilder {
     strategy: Arc<dyn OffsetStrategy>,
     in_clause: Option<(String, Vec<Value>)>,
     order_random: bool,
-    key_ranges: Option<(String, Vec<(Value, Value)>)>,
+    key_ranges: Option<KeyRanges>,
 }
 
 impl FetchRowsRequestBuilder {
@@ -100,9 +107,9 @@ impl FetchRowsRequestBuilder {
         self
     }
 
-    /// Keeps only rows whose `column` falls in one of `ranges`
-    pub fn key_ranges(mut self, column: String, ranges: Vec<(Value, Value)>) -> Self {
-        self.key_ranges = Some((column, ranges));
+    /// Keeps only the rows `ranges` selects
+    pub fn key_ranges(mut self, ranges: KeyRanges) -> Self {
+        self.key_ranges = Some(ranges);
         self
     }
 

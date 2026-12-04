@@ -1,5 +1,5 @@
 use super::{
-    ColumnKind, NormalColumn, NormalSql, Segments, bound_of,
+    ColumnKind, NULL_SEGMENT, NormalColumn, NormalSql, Segments, bound_of,
     expr::{cast, column, framed, func, op, table},
 };
 use crate::{error::DbError, sql::filter::SqlFilter, sql_filter_expr};
@@ -40,17 +40,34 @@ pub fn within_keys(
     filter: Option<&Expr>,
     lo: Option<Value>,
     hi: Option<Value>,
+    nulls: bool,
 ) -> Option<Expr> {
     let k = || column(Some(table_name), key);
     let bound = |op_: BinaryOperator, v: Value| op(k(), op_, Expr::Value(v));
-    [
-        filter.cloned(),
+    let bounds = [
         lo.map(|v| bound(BinaryOperator::GtEq, v)),
         hi.map(|v| bound(BinaryOperator::LtEq, v)),
     ]
     .into_iter()
     .flatten()
-    .reduce(|a, b| op(a, BinaryOperator::And, b))
+    .reduce(|a, b| op(a, BinaryOperator::And, b));
+
+    // No bound matches a NULL key: the lane that takes them adds them back.
+    let keys = match bounds {
+        Some(b) if nulls => Some(op(
+            b,
+            BinaryOperator::Or,
+            Expr::IsNull {
+                expr: Box::new(k()),
+                negated: false,
+            },
+        )),
+        b => b,
+    };
+    [filter.cloned(), keys]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| op(a, BinaryOperator::And, b))
 }
 
 /// `SELECT MIN(key) AS lo, MAX(key) AS hi`: the range a level-0 grid covers.
@@ -120,10 +137,19 @@ pub fn fingerprint_query(
             let k = || sql.key_number(key.kind, column(Some(table_name), &key.name));
             let lo = || Expr::Value(Value::Int(*lo));
             let seg = Expr::Case {
-                when_branches: vec![(
-                    op(k(), BinaryOperator::Lt, lo()),
-                    Expr::Literal("-1".into()),
-                )],
+                when_branches: vec![
+                    (
+                        Expr::IsNull {
+                            expr: Box::new(column(Some(table_name), &key.name)),
+                            negated: false,
+                        },
+                        Expr::Literal(NULL_SEGMENT.to_string()),
+                    ),
+                    (
+                        op(k(), BinaryOperator::Lt, lo()),
+                        Expr::Literal("-1".into()),
+                    ),
+                ],
                 else_expr: Some(Box::new(op(
                     op(k(), BinaryOperator::Minus, lo()),
                     BinaryOperator::IntDiv,
@@ -239,6 +265,7 @@ mod tests {
             None,
             Some(Value::Int(5_001)),
             Some(Value::Int(10_000)),
+            false,
         );
         let select = fingerprint_query(
             &MySqlNormal,
@@ -260,14 +287,22 @@ mod tests {
         );
         assert_eq!(params[3..], [Value::Int(5_001), Value::Int(10_000)]);
 
-        // Open ends add nothing.
-        assert!(within_keys("orders", "id", None, None, None).is_none());
+        // Open ends add nothing, NULLs included: no bound excludes them.
+        assert!(within_keys("orders", "id", None, None, None, false).is_none());
+        assert!(within_keys("orders", "id", None, None, None, true).is_none());
         let filter = op(
             column(Some("orders"), "state"),
             BinaryOperator::Eq,
             column(Some("orders"), "wanted"),
         );
-        let lane = within_keys("orders", "id", Some(&filter), None, Some(Value::Int(9)));
+        let lane = within_keys(
+            "orders",
+            "id",
+            Some(&filter),
+            None,
+            Some(Value::Int(9)),
+            false,
+        );
         let sql = render(
             &key_range_query("orders", "id", lane.as_ref()),
             &PostgresNormal,
@@ -298,10 +333,35 @@ mod tests {
              FROM (SELECT `seg`, MD5(CONCAT(\
              CASE WHEN `c0` IS NULL THEN '~' ELSE CONCAT(OCTET_LENGTH(`c0`), ':', `c0`) END, \
              CASE WHEN `c1` IS NULL THEN '~' ELSE CONCAT(OCTET_LENGTH(`c1`), ':', `c1`) END)) AS `h` \
-             FROM (SELECT CASE WHEN (`orders`.`id` < ?) THEN -1 ELSE ((`orders`.`id` - ?) DIV ?) END AS `seg`, \
+             FROM (SELECT CASE WHEN `orders`.`id` IS NULL THEN -2 WHEN (`orders`.`id` < ?) THEN -1 ELSE ((`orders`.`id` - ?) DIV ?) END AS `seg`, \
              CAST(`orders`.`id` AS CHAR) AS `c0`, \
              TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM CAST(`orders`.`amount` AS CHAR))) AS `c1` \
              FROM `orders` AS `orders`) AS `v`) AS `x` GROUP BY `seg` ORDER BY `seg`"
+        );
+    }
+
+    /// Rows with a NULL first key are segment -2 at level 0, and the lane
+    /// that takes them adds them back past its bounds.
+    #[test]
+    fn null_keys_are_a_segment_of_their_own() {
+        let grid = Segments::Grid { lo: 1, width: 10 };
+        let sql = render(
+            &fingerprint_query(&PostgresNormal, "orders", &id(), &columns(), &grid, None),
+            &PostgresNormal,
+        );
+        assert!(
+            sql.contains(r#"CASE WHEN "orders"."id" IS NULL THEN -2 WHEN"#),
+            "{sql}"
+        );
+
+        let lane = within_keys("orders", "id", None, None, Some(Value::Int(9)), true);
+        let sql = render(
+            &key_range_query("orders", "id", lane.as_ref()),
+            &PostgresNormal,
+        );
+        assert!(
+            sql.ends_with(r#"WHERE (("orders"."id" <= $1) OR "orders"."id" IS NULL)"#),
+            "{sql}"
         );
     }
 

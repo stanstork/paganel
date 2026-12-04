@@ -15,6 +15,10 @@ use crate::sql::metadata::column::ColumnMetadata;
 use model::integrity::normal::Family;
 use query_builder::{ast::expr::Expr, dialect::QueryDialect};
 
+/// Level 0's segment for the rows whose first key is NULL: no key range
+/// holds them, so they are counted on their own.
+pub const NULL_SEGMENT: i64 = -2;
+
 /// What one side's column is, as far as normal text cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {

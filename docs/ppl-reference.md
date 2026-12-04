@@ -246,6 +246,11 @@ pair "orders" {
 
   key   = ["id"]                          // optional, see below
   grace = "30s"                           // optional, default 30s; "0s" disables the re-check
+
+  mode      = "auto"                      // optional: "auto" (default), "blocks" or "full"
+  leaf_rows = 10000                       // optional, block mode
+  lanes     = 1                           // optional, block mode
+  timeout   = "10m"                       // optional, block mode
 }
 ```
 
@@ -265,6 +270,10 @@ pair "orders" {
 | `map { source.a = target.b }` | Pairs two columns named differently. Either order; one line per column. It renames only; values are not converted. |
 | `key` | The columns that identify a row, when neither table's primary key fits. A bare name is the same on both sides; write `source.x` or `target.y` for a column `map` renames. Default: the target's primary key, else the source's. |
 | `grace` | How long to wait before re-reading the keys that differ, so rows still being copied are not reported. A duration such as `"30s"`, `"5m"`. |
+| `mode` | How the pair is compared. `"auto"` (default): [block mode](drift.md#block-mode) when the columns and key allow it, else a full read. `"blocks"`: block mode, or an error saying why not. `"full"`: always read both tables in full. |
+| `leaf_rows` | Block mode: a differing key range with at most this many rows is read rather than split. A positive number; default `10000`. |
+| `lanes` | Block mode: sessions per side that fingerprint in parallel, from 1 to 16; default `1`. Each lane is a busy core on each database while it runs. |
+| `timeout` | Block mode: the limit on each query, set on the server. A duration; default `"10m"`, `"0s"` for none. |
 
 Every column must be accounted for: compared on both sides (by name, case-insensitive, or through `map`) or ignored. A column only one side has fails the pair with the names to add to `ignore` or `map`.
 

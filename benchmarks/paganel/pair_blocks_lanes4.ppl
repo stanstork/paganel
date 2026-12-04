@@ -1,0 +1,24 @@
+// Benchmark: pair over the synthetic table, with 4 lanes per side; block
+// mode (mode = "blocks": a fallback is an error, never a silent full read).
+//
+// Compares the MySQL source with its Postgres copy made by synthetic.ppl.
+// discount_pct is a FLOAT, which block mode doesn't compare; it is ignored in
+// every variant so the runs compare the same columns.
+
+connection "src" {
+    driver = "mysql"
+    url    = env("BENCH_SYNTH_MYSQL_URL")
+}
+
+connection "dst" {
+    driver = "postgres"
+    url    = env("BENCH_SYNTH_PG_URL")
+}
+
+pair "orders" {
+    source { connection = connection.src table = "orders" ignore = ["discount_pct"] }
+    target { connection = connection.dst table = "orders" ignore = ["discount_pct"] }
+    grace = "0s"
+    mode  = "blocks"
+    lanes = 4
+}

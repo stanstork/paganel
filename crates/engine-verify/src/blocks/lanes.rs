@@ -82,7 +82,11 @@ impl<'a> Lanes<'a> {
         let parts = try_join_all(
             self.all()
                 .zip(grid.lanes(self.len()))
-                .map(|(side, keys)| self.counted(side.fingerprint(&segments, keys))),
+                .enumerate()
+                // The first lane also counts the rows with a NULL key.
+                .map(|(lane, (side, keys))| {
+                    self.counted(side.fingerprint(&segments, keys, lane == 0))
+                }),
         )
         .await?;
         Ok(by_segment(parts))
@@ -111,7 +115,10 @@ impl<'a> Lanes<'a> {
                         .map(|(i, &(lo, hi))| ((base + i) as i64, lo, hi))
                         .collect(),
                 );
-                hashes.extend(self.counted(side.fingerprint(&query, (None, None))).await?);
+                hashes.extend(
+                    self.counted(side.fingerprint(&query, (None, None), false))
+                        .await?,
+                );
             }
             Ok::<_, VerifyError>(hashes)
         }))

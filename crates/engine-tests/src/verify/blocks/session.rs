@@ -2,7 +2,7 @@
 mod tests {
     use crate::verify::blocks::support::{plan, settings};
     use connectors::{
-        sql::request::FetchRowsRequestBuilder,
+        sql::request::{FetchRowsRequestBuilder, KeyRanges},
         traits::{executor::QueryExecutor, reader::DataReader},
     };
     use engine_core::{dispatch_driver, drivers::DriverRef};
@@ -90,13 +90,14 @@ mod tests {
         let request = FetchRowsRequestBuilder::new("actor".into())
             .alias("actor".into())
             .columns(meta.select_fields())
-            .key_ranges(
-                "actor_id".into(),
-                vec![
+            .key_ranges(KeyRanges {
+                column: "actor_id".into(),
+                ranges: vec![
                     (Value::Int(1), Value::Int(10)),
                     (Value::Int(100), Value::Int(104)),
                 ],
-            )
+                nulls: false,
+            })
             .limit(1_000)
             .build();
         let rows = dispatch_driver!(&mysql, |d| d.fetch(request).await).expect("fetch");

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{error::VerifyError, pair::SideSpecs, profile::BlockProfile};
 use connectors::sql::{
-    checksum::{ColumnKind, bound_of},
+    checksum::{ColumnKind, NULL_SEGMENT, bound_of},
     metadata::table::TableMetadata,
 };
 use engine_core::{drivers::DriverRef, plan::pair::PairSpec};
@@ -90,7 +90,8 @@ pub(super) async fn narrow(
         (Probe::Unsupported(reason), _) | (_, Probe::Unsupported(reason)) => {
             return Ok(Narrowed::Fallback(reason));
         }
-        (Probe::Empty, Probe::Empty) => return Ok(Narrowed::Match(BlockStats::default())),
+        // No key that isn't NULL: level 0 still compares the NULL ones.
+        (Probe::Empty, Probe::Empty) => (0, 0),
         (Probe::Range(lo, hi), Probe::Empty) | (Probe::Empty, Probe::Range(lo, hi)) => (lo, hi),
         (Probe::Range(l1, h1), Probe::Range(l2, h2)) => (l1.min(l2), h1.max(h2)),
     };
@@ -119,6 +120,20 @@ pub(super) async fn narrow(
         ],
         segments: a.keys().chain(b.keys()).collect::<BTreeSet<_>>().len() as u64,
         ..BlockStats::default()
+    };
+
+    // Rows with a NULL first key have no key range: they're compared as one
+    // segment and, if it differs, read whole by the leaf read.
+    let (mut a, mut b) = (a, b);
+    let (null_a, null_b) = (a.remove(&NULL_SEGMENT), b.remove(&NULL_SEGMENT));
+    let nulls = !matches!((null_a, null_b), (Some(x), Some(y)) if (x.rows, x.h1, x.h2) == (y.rows, y.h1, y.h2))
+        && (null_a.is_some() || null_b.is_some());
+    let null_rows = if nulls {
+        null_a
+            .map_or(0, |h| h.rows)
+            .max(null_b.map_or(0, |h| h.rows))
+    } else {
+        0
     };
     let mut current = differing(&a, &b, |seg| grid.range(seg))?;
 
@@ -149,13 +164,14 @@ pub(super) async fn narrow(
 
     // Wide differences: narrowing would only add round trips.
     let total = stats.rows[0].max(stats.rows[1]);
-    let differing_rows: u64 = current.iter().map(|s| s.rows).sum();
+    let differing_rows: u64 = current.iter().map(|s| s.rows).sum::<u64>() + null_rows;
     if differing_rows.saturating_mul(2) > total {
         info!(pair = %spec.name, differing_rows, total, "differences span over half the rows; reading those segments in full");
         return Ok(finish(
             current.into_iter().map(|s| s.range).collect(),
             stats,
             keys,
+            nulls,
         ));
     }
 
@@ -178,7 +194,7 @@ pub(super) async fn narrow(
         profile.rounds += lap(&mut mark);
     }
 
-    Ok(finish(leaves, stats, keys))
+    Ok(finish(leaves, stats, keys, nulls))
 }
 
 /// Fingerprint `segments` again on both sides; keep those that still differ.
@@ -251,11 +267,18 @@ async fn watched<T>(
     }
 }
 
-fn finish(ranges: Vec<KeyRange>, mut stats: BlockStats, keys: [ColumnKind; 2]) -> Narrowed {
+/// The leaf read's ranges, as each side binds them. `nulls`: the NULL-key
+/// segment differs, so its rows are read too.
+fn finish(
+    ranges: Vec<KeyRange>,
+    mut stats: BlockStats,
+    keys: [ColumnKind; 2],
+    nulls: bool,
+) -> Narrowed {
     let ranges = merge(ranges);
-    stats.leaf_ranges = ranges.len() as u64;
+    stats.leaf_ranges = ranges.len() as u64 + u64::from(nulls);
 
-    if ranges.is_empty() {
+    if ranges.is_empty() && !nulls {
         return Narrowed::Match(stats);
     }
 
@@ -270,6 +293,7 @@ fn finish(ranges: Vec<KeyRange>, mut stats: BlockStats, keys: [ColumnKind; 2]) -
         ranges: LeafRanges {
             source: bounds(keys[0]),
             target: bounds(keys[1]),
+            nulls,
         },
         stats,
     }
