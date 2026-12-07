@@ -221,7 +221,7 @@ platform from the [latest release](https://github.com/stanstork/paganel/releases
 or:
 
 ```bash
-v=0.1.1   # or whatever the latest release is
+v=0.2.0   # or whatever the latest release is
 
 # Linux x86_64 (swap in aarch64-unknown-linux-gnu on arm64)
 curl -fsSL "https://github.com/stanstork/paganel/releases/download/v$v/pag-$v-x86_64-unknown-linux-gnu.tar.gz" | tar xz

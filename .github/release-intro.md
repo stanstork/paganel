@@ -10,6 +10,9 @@ databases and a first migration in about two minutes.
 - **Verified migrations.** `apply --integrity` records a keyed Merkle receipt per
   table while it writes; `verify` re-reads the destination later and names any
   row that differs, with no connection to the source.
+- **Drift checks.** `pag drift` re-checks receipts and compares live copies
+  made by any tool, reading only the key ranges that differ, and posts the
+  result to Slack or a signed webhook.
 - **Plugins.** Transforms, filters, sources and sinks, sandboxed in WASM. Write
   them in Rust against
   [paganel-plugin-sdk](https://crates.io/crates/paganel-plugin-sdk), or point a
