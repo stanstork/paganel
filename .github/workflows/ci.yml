@@ -118,10 +118,13 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@stable
 
+            # --no-upgrade: the runner image ships MySQL (server included).
+            # Upgrading it runs mysql-server's postinst, which fails while the
+            # MySQL service container holds port 3306.
             - name: Install DB clients
               run: |
                   sudo apt-get update
-                  sudo apt-get install -y postgresql-client mysql-client
+                  sudo apt-get install -y --no-upgrade postgresql-client mysql-client
 
             - name: Wait for Postgres
               run: |
