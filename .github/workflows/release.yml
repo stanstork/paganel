@@ -142,8 +142,9 @@ jobs:
                       target: aarch64-unknown-linux-gnu
                     - os: macos-15
                       target: aarch64-apple-darwin
-                    - os: macos-15-intel
+                    - os: macos-15
                       target: x86_64-apple-darwin
+                      rosetta: true
                     - os: windows-latest
                       target: x86_64-pc-windows-msvc
         env:
@@ -196,6 +197,13 @@ jobs:
                   test -f "$dir/LICENSE"
                   test -x "$dir/$bin"
                   echo "PAG=$PWD/$dir$bin" >> "$GITHUB_ENV"
+
+            - name: Run the Intel binary under Rosetta 2
+              if: matrix.rosetta
+              run: |
+                  /usr/bin/pgrep -q oahd || softwareupdate --install-rosetta --agree-to-license
+                  file "$PAG" | grep -q x86_64
+                  arch -x86_64 "$PAG" --version
 
             - name: Version and help
               shell: bash
